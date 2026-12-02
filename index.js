@@ -449,7 +449,7 @@ const CONFIG = deepFreeze({
   // toutes clés confondus (essai, nouvel essai, rotation de clé, réduction de contexte, essai sans outils, continuation d'un flux coupé).
   // Le compteur n'est JAMAIS remis à zéro quand on change de modèle, de clé ou de fournisseur. Un tour d'agent = une nouvelle génération.
   LLM_BUDGET: {
-    MAX_ATTEMPTS: envInt("LLM_MAX_ATTEMPTS", 3),            // tentatives maximales par génération
+    MAX_ATTEMPTS: envInt("LLM_MAX_ATTEMPTS", 5),            // tentatives maximales par génération
     WAIT_ROUNDS: envInt("LLM_WAIT_ROUNDS", 1),                 // [PERF] relances « on patiente » après une panne passagère (avant : 8)
     WAIT_MAX_MS: envInt("LLM_WAIT_MAX_MS", 3000),      // [PERF] pause maximale entre deux relances (avant : 30 s)
     MAX_TOTAL_MS: envInt("LLM_MAX_TOTAL_MS", 180000) // durée totale maximale d'une opération (5 min) : plafonne AUSSI les deadlines des appelants
@@ -1871,10 +1871,29 @@ class ProviderError extends Error {
   }
 }
 
+function parseRetryDelayMs(body) {
+  const b = String(body || "");
+  let m;
+  if ((m = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i.exec(b))) return Math.round(parseFloat(m[1]) * 1000);                           // Gemini
+  if ((m = /try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:(\d+(?:\.\d+)?)(ms|s))?/i.exec(b)) && (m[1] || m[2] || m[3])) {         // Groq / OpenAI
+    const ms = (m[1] ? +m[1] * 3600000 : 0) + (m[2] ? +m[2] * 60000 : 0) + (m[3] ? (m[4].toLowerCase() === "ms" ? +m[3] : +m[3] * 1000) : 0);
+    if (ms > 0) return Math.round(ms);
+  }
+  return null;
+}
 function classifyHttp(status, body, retryAfterHeader) {
-  const retryAfterMs = retryAfterHeader && /^\d+$/.test(retryAfterHeader) ? parseInt(retryAfterHeader, 10) * 1000 : null;
+  let retryAfterMs = retryAfterHeader && /^\d+$/.test(retryAfterHeader) ? parseInt(retryAfterHeader, 10) * 1000 : null;
   const text = String(body || "").slice(0, 300);
-  if (status === 429) return new ProviderError("rate_limit", `HTTP 429 ${text}`, { status, retryAfterMs });
+  if (status === 429) {
+    // [FIX] Avant : cooldown fixe de 15 s quel que soit le message → la clé était réessayée trop tôt (nouveau 429) ou, pour un quota JOURNALIER
+    // ou « limit: 0 » (pas de quota gratuit sur ce modèle), martelée à chaque message. Maintenant : délai réel annoncé par le fournisseur.
+    const full = String(body || "");
+    if (retryAfterMs === null) retryAfterMs = parseRetryDelayMs(full);
+    const longQuota = /PerDay|per day|daily|"limit"\s*:\s*0\b|limit:\s*0\b|RESOURCE_EXHAUSTED[\s\S]{0,400}free_tier/i.test(full) && !/PerMinute|per minute/i.test(full.slice(0, 1200) + "");
+    if (longQuota && (retryAfterMs === null || retryAfterMs < 600000)) retryAfterMs = Math.max(retryAfterMs || 0, 600000);   // 10 min
+    else if (retryAfterMs !== null) retryAfterMs = Math.min(Math.max(retryAfterMs, 1500), 90000);
+    return new ProviderError("rate_limit", `HTTP 429 ${text}`, { status, retryAfterMs });
+  }
   if (status === 401 || status === 403 || status === 402) return new ProviderError("auth", `HTTP ${status} ${text}`, { status });
   if (status === 404) return new ProviderError("model", `HTTP 404 ${text}`, { status });
   if (status === 413 || (status === 400 && /context|too long|maximum|max_tokens|token limit/i.test(text))) return new ProviderError("context", `HTTP ${status} ${text}`, { status });
@@ -2004,17 +2023,26 @@ function llmHealthSummary() {
 
 /** Clés d'un provider : cooldown INDIVIDUEL (un 429 met une clé de côté, pas tout le provider). */
 class KeyPool {
-  constructor(name, keys) { this.name = name; this.keys = keys.map((k) => ({ ...k, until: 0 })); this.rr = 0; }
-  pick() {
+  constructor(name, keys) { this.name = name; this.keys = keys.map((k) => ({ ...k, until: 0, byModel: new Map() })); this.rr = 0; }
+  // [FIX « réf : rate_limit »] Les quotas Groq / Gemini / Cerebras sont PAR MODÈLE. Avant, un seul 429 (ex. gemini-3.1-pro-preview, quota gratuit = 0)
+  // mettait toute la clé de côté : les autres modèles du même fournisseur (flash, flash-lite, llama 8b…) étaient sautés alors qu'ils auraient répondu.
+  // Maintenant : `until` = blocage de toute la clé (auth), `byModel` = blocage d'un seul modèle (429).
+  _free(k, model, t) { return k.until <= t && (!model || (k.byModel.get(model) || 0) <= t); }
+  pick(model = null) {
     const t = now();
     for (let i = 0; i < this.keys.length; i++) {
       const k = this.keys[(this.rr + i) % this.keys.length];
-      if (k.until <= t) { this.rr = (this.rr + i + 1) % this.keys.length; return k; }
+      if (this._free(k, model, t)) { this.rr = (this.rr + i + 1) % this.keys.length; return k; }
     }
     return null;
   }
-  minWaitMs() { return this.keys.length ? Math.max(0, Math.min(...this.keys.map((k) => k.until)) - now()) : Infinity; }
-  cool(label, ms) { const k = this.keys.find((x) => x.label === label); if (k) k.until = Math.max(k.until, now() + ms); }
+  minWaitMs(model = null) { return this.keys.length ? Math.max(0, Math.min(...this.keys.map((k) => Math.max(k.until, (model && k.byModel.get(model)) || 0))) - now()) : Infinity; }
+  cool(label, ms, model = null) {
+    const k = this.keys.find((x) => x.label === label);
+    if (!k) return;
+    if (model) k.byModel.set(model, Math.max(k.byModel.get(model) || 0, now() + ms));
+    else k.until = Math.max(k.until, now() + ms);
+  }
 }
 const keyPools = Object.fromEntries(Object.entries(PROVIDERS).map(([n, p]) => [n, new KeyPool(n, p.keys)]));
 
@@ -2100,7 +2128,7 @@ function sanitizeGeminiSchema(sc) {
   return out;
 }
 
-function toGeminiPayload(messages, images, tools, { maxTokens, temperature, model, reasoningEffort }) {
+function toGeminiPayload(messages, images, tools, { maxTokens, temperature, model, reasoningEffort, retryEmpty }) {
   const sys = [];
   const contents = [];
   for (const m of messages) {
@@ -2116,9 +2144,15 @@ function toGeminiPayload(messages, images, tools, { maxTokens, temperature, mode
     if (m.role === "assistant" && m.tool_calls?.length) {
       const parts = [];
       if (m.content) parts.push({ text: m.content });
+      let firstCall = true;
       for (const c of m.tool_calls) {
         const p = { functionCall: { name: c.function.name, args: safeJsonParse(c.function.arguments, {}) } };
         if (c._sig) p.thoughtSignature = c._sig;
+        // [FIX recherche web / outils] Gemini 3 exige une « thoughtSignature » sur le 1er functionCall du tour. Quand l'appel d'outil a été produit par
+        // Groq (1er de la chaîne) puis que Groq tombe en 429/413 à l'étape suivante, Gemini recevait un appel SANS signature → 400 → modèle écarté.
+        // Valeur documentée par Google pour les historiques « importés » d'un autre modèle.
+        else if (firstCall && /gemini-3/.test(model || "")) p.thoughtSignature = "skip_thought_signature_validator";
+        firstCall = false;
         parts.push(p);
       }
       contents.push({ role: "model", parts });
@@ -2141,6 +2175,7 @@ function toGeminiPayload(messages, images, tools, { maxTokens, temperature, mode
   if (/gemini-3/.test(model || "")) {
     body.generationConfig.thinkingConfig.thinkingLevel = reasoningEffort === "high" ? "high" : "low";
     body.generationConfig.maxOutputTokens = Math.max(maxTokens || 8000, 1024);
+    if (retryEmpty) body.generationConfig.maxOutputTokens = Math.max(body.generationConfig.maxOutputTokens, 4096);   // la réflexion ne doit plus manger tout le budget
   }
   if (sys.length) body.systemInstruction = { parts: [{ text: sys.join("\n\n") }] };
   if (tools?.length) {
@@ -2217,15 +2252,16 @@ async function streamGemini({ pc, cfg, key, messages, tools, images, wd, h, tool
   } catch (e) { throw wd.signal.aborted ? e : new ProviderError("network", `réseau: ${e.message}`); }
   if (!res.ok) throw classifyHttp(res.status, await res.text().catch(() => ""), res.headers.get("retry-after"));
 
-  let text = "", reasoning = "", usage = null, finish = null;
+  let text = "", reasoning = "", usage = null, finish = null, blockReason = null;
   const toolCalls = [];
   try {
     for await (const ev of readSSE(res.body)) {
       if (ev.activity) { if (wd.started) wd.beat(); continue; }
       const chunk = safeJsonParse(ev.data);
       if (!chunk) continue;
-      if (chunk.error) throw classifyHttp(chunk.error.code || 500, chunk.error.message, null);
+      if (chunk.error) throw classifyHttp(chunk.error.code || 500, safeJsonStringify(chunk.error), null);
       if (chunk.usageMetadata) usage = chunk.usageMetadata;
+      if (chunk.promptFeedback?.blockReason) blockReason = chunk.promptFeedback.blockReason;
       if (chunk.candidates?.[0]?.finishReason) finish = chunk.candidates[0].finishReason;
       for (const part of chunk.candidates?.[0]?.content?.parts || []) {
         wd.beat();
@@ -2241,7 +2277,7 @@ async function streamGemini({ pc, cfg, key, messages, tools, images, wd, h, tool
     if (e instanceof ProviderError || wd.signal.aborted) throw e;
     throw new ProviderError("network", `flux interrompu: ${e.message}`);
   }
-  return { text, reasoning, toolCalls, usage, finish };
+  return { text, reasoning, toolCalls, usage, finish, blockReason };
 }
 
 /** Faux LLM déterministe (FAKE_LLM=1) : tests de charge / auto-test sans clé ni réseau. */
@@ -2401,7 +2437,7 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
   // [audit] plafond ABSOLU de durée, quel que soit le deadline demandé par l'appelant (un job « lourd » pouvait durer 10 min)
   const callStartedAt = now();
   deadlineAt = Math.min(deadlineAt, callStartedAt + CONFIG.LLM_BUDGET.MAX_TOTAL_MS);
-  const attemptsMax = Math.max(1, Math.min(3, maxAttempts || CONFIG.LLM_BUDGET.MAX_ATTEMPTS));
+  const attemptsMax = Math.max(1, Math.min(6, maxAttempts || CONFIG.LLM_BUDGET.MAX_ATTEMPTS));
   let attemptsUsed = 0;
   const T = profile === "live" ? CONFIG.TIMEOUTS.LIVE : lane === "heavy" ? CONFIG.TIMEOUTS.HEAVY : CONFIG.TIMEOUTS.LIGHT;
   const { healthy, lastResort } = health.rank(chain);
@@ -2424,6 +2460,15 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
     let toolsHere = learned?.noTools ? null : tools;
     let effort = pc.reasoningEffort;
     let attempt = 0, shrinks = 0, noToolRetry = false, effortRetry = false, guard = 0;
+    // [FIX] Un échec INSTANTANÉ (429, 413, 400, réponse vide, modèle absent) ne doit pas consommer le budget de tentatives ni le budget d'opération :
+    // une question avec recherche web a besoin d'au moins 2-3 générations « utiles » ; avec 5 générations au total, deux échecs rapides
+    // suffisaient à épuiser le budget et à afficher l'erreur. Le délai global (deadlineAt) continue de borner la durée.
+    const refundAttempt = () => {
+      if (fastRefunds >= 10) return;
+      fastRefunds++;
+      attemptsUsed = Math.max(0, attemptsUsed - 1);
+      if (operationBudget && typeof operationBudget.attempts === "number" && operationBudget.attempts > 0) operationBudget.attempts--;
+    };
 
     while (guard++ < 10) {
       if (signal.aborted) throw abortError();
@@ -2431,11 +2476,11 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
       if (remaining < 2500) { lastErr = lastErr || new ProviderError("timeout_total", "délai global dépassé"); if (lastErr) lastErr.exhausted = lastErr.exhausted || "time"; break providers; }
       if (attemptsUsed >= attemptsMax) { lastErr = lastErr || new ProviderError("server", "budget de tentatives épuisé"); lastErr.exhausted = "attempts"; break providers; }
 
-      const key = pool.pick();
+      const key = pool.pick(pc.model);
       if (!key) {
-        const wait = pool.minWaitMs();
+        const wait = pool.minWaitMs(pc.model);
         if (wait <= 2000 && remaining > wait + 8000) { await sleep(wait + 20, signal); continue; }   // toutes les clés refroidissent peu : on patiente
-        lastErr = lastErr || new ProviderError("rate_limit", "toutes les clés sont en cooldown");
+        if (!lastErr) { lastErr = new ProviderError("rate_limit", `clé(s) en cooldown pour ${pc.model}`); lastErr.provider = pc.provider; }   // [FIX] « réf » indiquait un fournisseur vide
         break;
       }
       if (!health.acquire(pc)) break;
@@ -2507,7 +2552,12 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
         if (tail.text) { visible += tail.text; emit.token(tail.text); }
         if (tail.reasoning) emit.reasoning(tail.reasoning);
         wd.stop();
-        if (!visible && !r.toolCalls.length && !committed) throw new ProviderError("empty", "réponse vide");
+        if (!visible && !r.toolCalls.length && !committed) {
+          const why = [r.finish && `finish=${r.finish}`, r.blockReason && `block=${r.blockReason}`, r.reasoning && !visible && "pensée seule"].filter(Boolean).join(", ");
+          const emptyErr = new ProviderError("empty", `réponse vide${why ? ` (${why})` : ""}`);
+          emptyErr.finish = r.finish || null; emptyErr.blockReason = r.blockReason || null;
+          throw emptyErr;   // [FIX] la cause réelle (SAFETY, MAX_TOKENS, MALFORMED_FUNCTION_CALL…) apparaît désormais dans les logs
+        }
         health.record(pc, "ok", { latencyMs: now() - startedAt, ttftMs: ttft ?? now() - startedAt });
         M.llm.inc({ provider: pc.provider, model: pc.model, outcome: "ok" });
         M.ttft.observe({ provider: pc.provider, model: pc.model }, (ttft ?? 0) / 1000);
@@ -2534,7 +2584,7 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
 
         // ---- [FIX] modèle retiré (404) : instantané → ne consomme pas le budget de tentatives, écarté 6 h, remplacement automatique ----
         if (err.kind === "model") {
-          attemptsUsed = Math.max(0, attemptsUsed - 1);
+          refundAttempt();
           health.ban(pc, CONFIG.HEALTH.MODEL_BAN_MS);
           logger.error({ provider: pc.provider, model: pc.model, status: err.status }, "modèle introuvable/retiré (404) → écarté ; changer la variable d'environnement du modèle ou laisser l'auto-réparation le remplacer");
           queueModelHeal(pc, err);
@@ -2545,6 +2595,7 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
         if (err.kind === "context" && shrinks < 2) {
           shrinks++;
           health.release(pc);
+          if (!visible) refundAttempt();
           const lim = parseLimitError(err.message);
           const tTok = toolTokens(toolsHere);
           const inTok = estimateTokens(safeJsonStringify(workHere)) + tTok;
@@ -2561,23 +2612,29 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
         if (err.kind === "client" && toolsHere?.length && !noToolRetry) {   // 400 « tool_use_failed » & co : on réessaie sans outils
           noToolRetry = true; toolsHere = null;
           health.release(pc);
+          if (!visible && !committed) refundAttempt();
           continue;
         }
-        if (err.kind === "empty" && effort !== "low" && !effortRetry) {   // tout le budget a été « pensé » : effort réduit
-          effortRetry = true; effort = "low";
+        // [FIX « réf : gemini2 empty »] Avant : le nouvel essai ne changeait RIEN pour Gemini (son niveau de réflexion ne dépend pas de `effort`) →
+        // même requête, même réponse vide, une tentative brûlée. Maintenant : Gemini est relancé SANS outils (un MALFORMED_FUNCTION_CALL / appel
+        // d'outil refusé donne une réponse vide) et avec davantage de jetons de sortie ; Groq/Cerebras gardent l'effort « low ».
+        if (err.kind === "empty" && !effortRetry && !committed) {
+          effortRetry = true;
+          if (cfg.kind === "gemini") { toolsHere = null; pcx = { ...pcx, retryEmpty: true, maxTokens: Math.max(pcx.maxTokens, 4096) }; }
+          else if (effort !== "low") effort = "low";
+          else { toolsHere = null; }
           health.release(pc);
+          refundAttempt();
           continue;
         }
 
         // [FIX] Un 429 / refus d'authentification instantané (aucun texte émis) ne doit pas brûler le budget de tentatives : comme pour le 404,
         // on passe au fournisseur suivant (plafonné à 4 remboursements ; le budget d'opération et le délai global restent appliqués).
-        if ((err.kind === "rate_limit" || err.kind === "auth") && !visible && !committed && fastRefunds < 4 && !(err.kind === "rate_limit" && pool.pick())) {
-          fastRefunds++; attemptsUsed = Math.max(0, attemptsUsed - 1);
-        }
+        if (err.kind === "rate_limit") pool.cool(key.label, err.retryAfterMs ?? CONFIG.HEALTH.KEY_COOLDOWN_MS, pc.model);   // [FIX] cooldown de CE modèle seulement
+        if ((err.kind === "rate_limit" || err.kind === "auth" || err.kind === "empty") && !visible && !committed && !(err.kind === "rate_limit" && pool.pick(pc.model))) refundAttempt();
         health.record(pc, err.kind);
-        if (err.kind === "rate_limit") pool.cool(key.label, err.retryAfterMs ?? CONFIG.HEALTH.KEY_COOLDOWN_MS);
         if (err.kind === "auth") pool.cool(key.label, CONFIG.HEALTH.KEY_AUTH_COOLDOWN_MS);
-        if (err.kind === "rate_limit" && pool.pick()) { attempt++; continue; }       // une autre clé est libre
+        if (err.kind === "rate_limit" && pool.pick(pc.model)) { attempt++; continue; }       // une autre clé est libre pour ce modèle
         if ((err.kind === "server" || err.kind === "network") && attempt < CONFIG.RETRY.MAX_PER_PROVIDER) {
           const backoff = CONFIG.RETRY.BASE_MS * 2 ** attempt + Math.floor(Math.random() * 150);   // exponentiel + jitter
           await sleep(Math.min(backoff, Math.max(0, deadlineAt - now() - 3000)), signal);        // jamais au-delà du temps restant
@@ -4821,7 +4878,7 @@ const chat = {
       if (!live && operationBudgetLib?.createOperationBudget) {
         operationBudget = operationBudgetLib.createOperationBudget({
           startedAt, deadlineAt,
-          maxAttempts: envInt("LLM_MAX_OPERATION_GENERATIONS", 5),
+          maxAttempts: envInt("LLM_MAX_OPERATION_GENERATIONS", 8),
           maxDurationMs: deadlineAt - startedAt,
           maxInputTokens: envInt("LLM_OPERATION_MAX_INPUT_TOKENS", 24000),
           maxOutputTokens: envInt("LLM_OPERATION_MAX_OUTPUT_TOKENS", 6500)
