@@ -2,7 +2,10 @@
 // ================================================================================
 // luba-ocr.js — Lecture du texte et des nombres dans les IMAGES et les PDF SCANNÉS (OCR local, gratuit)
 //
-// Moteur : binaire système `tesseract` (+ `pdftoppm` de poppler-utils pour rasteriser les pages PDF).
+// Deux moteurs, choisis automatiquement (le premier disponible) :
+//   1) binaire système `tesseract` (+ `pdftoppm`/`pdfinfo` de poppler-utils pour les pages PDF) — le plus rapide (Docker) ;
+//   2) paquet npm `tesseract.js` (WASM, aucun binaire à installer) + `pdfjs-dist` et `@napi-rs/canvas` pour les pages PDF
+//      — pour les hébergements Node sans Docker (ex. Render « Node »).
 // Aucune API externe, aucune clé. Aucun code des fichiers analysés n'est exécuté ; les chemins passés aux
 // programmes sont toujours générés ici (jamais fournis par l'utilisateur) et il n'y a pas de shell (execFile).
 //
@@ -66,24 +69,72 @@ function run(cmd, args, { timeout = CFG.TIMEOUT_MS } = {}) {
   });
 }
 
-// ---------- détection de Tesseract (mise en cache) ----------
+// ---------- moteur 2 : tesseract.js (worker unique, libéré après inactivité) ----------
+let jsLib; function loadJs() { if (jsLib === undefined) { try { jsLib = require("tesseract.js"); } catch { jsLib = null; } } return jsLib; }
+let jsWorker = null, jsWorkerP = null, jsIdle = null;
+async function getJsWorker(langs) {
+  if (!jsWorkerP) {
+    const lib = loadJs();
+    jsWorkerP = lib.createWorker(langs.split("+"), 1, {
+      cachePath: process.env.OCR_CACHE_DIR || path.join(os.tmpdir(), "luba-tessdata"),
+      ...(process.env.OCR_LANG_PATH ? { langPath: process.env.OCR_LANG_PATH } : {}),
+      logger: () => {},
+    }).then((w) => { jsWorker = w; return w; }).catch((e) => { jsWorkerP = null; throw e; });
+  }
+  const w = await jsWorkerP;
+  clearTimeout(jsIdle);
+  jsIdle = setTimeout(() => { const old = jsWorker; jsWorker = null; jsWorkerP = null; if (old) old.terminate().catch(() => {}); }, num("OCR_IDLE_MS", 120000));
+  if (jsIdle.unref) jsIdle.unref();
+  return w;
+}
+/** Sortie tesseract.js → { text, words, confidence, hasText } avec le même filtrage que le TSV. */
+function filterJsData(data, minConf = CFG.MIN_CONF) {
+  const paras = Array.isArray(data?.paragraphs) && data.paragraphs.length
+    ? data.paragraphs.map((p) => p.lines || [])
+    : [Array.isArray(data?.lines) && data.lines.length ? data.lines : [{ words: data?.words || [] }]];
+  let words = 0, confSum = 0; const blocks = [];
+  for (const lines of paras) {
+    const ls = [];
+    for (const l of lines) {
+      const kept = [];
+      for (const w of l.words || []) {
+        const t = String(w.text || "").trim(), conf = Number(w.confidence);
+        if (!t || !Number.isFinite(conf) || conf < minConf || !ALNUM.test(t)) continue;
+        if (t.length === 1 && !/\d/.test(t) && conf < 70) continue;
+        kept.push(t); words++; confSum += conf;
+      }
+      if (kept.length) ls.push(kept.join(" "));
+    }
+    if (ls.length) blocks.push(ls.join("\n"));
+  }
+  const text = blocks.join("\n\n").trim();
+  const alnum = (text.match(/[\p{L}\p{N}]/gu) || []).length;
+  return { text, words, confidence: words ? Math.round(confSum / words) : 0, hasText: words > 0 && alnum >= CFG.MIN_CHARS };
+}
+
+// ---------- détection (mise en cache) ----------
 let detected = null, detectedAt = 0;
 async function detect() {
   if (detected && (detected.available || Date.now() - detectedAt < 5 * 60e3)) return detected;
+  const wanted = CFG.LANGS.split("+").map((x) => x.trim()).filter(Boolean);
+  let cliReason = "";
   try {
     const { stdout, stderr } = await run(CFG.BIN, ["--list-langs"], { timeout: 10000 });
-    const have = new Set(String(stdout || stderr).split(/\r?\n/).map((s) => s.trim()).filter((s) => /^[a-z_]{3,12}$/i.test(s) && s !== "osd"));
-    const wanted = CFG.LANGS.split("+").map((s) => s.trim()).filter(Boolean);
+    const have = new Set(String(stdout || stderr).split(/\r?\n/).map((x) => x.trim()).filter((x) => /^[a-z_]{3,12}$/i.test(x) && x !== "osd"));
     let langs = wanted.filter((l) => have.has(l));
     if (!langs.length && have.has("eng")) langs = ["eng"];
-    detected = langs.length ? { available: true, langs: langs.join("+") } : { available: false, reason: "aucune langue OCR installée" };
-  } catch (e) {
-    detected = { available: false, reason: e && e.code === "ENOENT" ? "tesseract non installé" : `tesseract inutilisable (${String(e && e.message).slice(0, 80)})` };
+    if (langs.length) detected = { available: true, engine: "cli", langs: langs.join("+") };
+    else cliReason = "aucune langue OCR installée";
+  } catch (e) { cliReason = e && e.code === "ENOENT" ? "tesseract non installé" : `tesseract inutilisable (${String(e && e.message).slice(0, 80)})`; }
+  if (!detected?.available) {
+    if (loadJs()) detected = { available: true, engine: "js", langs: wanted.join("+") || "eng" };
+    else detected = { available: false, reason: `${cliReason} ; paquet npm tesseract.js absent` };
   }
   detectedAt = Date.now();
   return detected;
 }
 const isAvailable = async () => (await detect()).available;
+async function engineInfo() { const d = await detect(); return d.available ? { ocr: true, engine: d.engine, langs: d.langs } : { ocr: false, reason: d.reason }; }
 
 // ---------- préparation de l'image (niveaux de gris, contraste, taille utile) ----------
 async function prepareImage(buf) {
@@ -127,8 +178,16 @@ function parseTsv(tsv, minConf = CFG.MIN_CONF) {
 }
 
 // ---------- OCR d'un fichier image déjà sur disque ----------
-async function ocrFile(file, langs) {
-  const { stdout } = await limit(() => run(CFG.BIN, [file, "stdout", "-l", langs, "--psm", CFG.PSM, "--oem", "1", "tsv"]));
+async function ocrFile(file, d) {
+  if (d.engine === "js") {
+    const buf = await fsp.readFile(file);
+    return limit(async () => {
+      const w = await getJsWorker(d.langs);
+      const t = setTimeout(() => { try { w.terminate(); } catch {} jsWorker = null; jsWorkerP = null; }, CFG.TIMEOUT_MS * 2);
+      try { return filterJsData((await w.recognize(buf)).data); } finally { clearTimeout(t); }
+    });
+  }
+  const { stdout } = await limit(() => run(CFG.BIN, [file, "stdout", "-l", d.langs, "--psm", CFG.PSM, "--oem", "1", "tsv"]));
   return parseTsv(stdout);
 }
 
@@ -148,7 +207,7 @@ async function ocrImage(buffer) {
     return await withTmp(async (dir) => {
       const f = path.join(dir, `in.${prep.ext}`);
       await fsp.writeFile(f, prep.buf);
-      return { available: true, ...(await ocrFile(f, d.langs)) };
+      return { available: true, ...(await ocrFile(f, d)) };
     });
   } catch (e) {
     return { available: true, error: e && e.killed ? "lecture trop longue" : "lecture impossible", hasText: false, text: "" };
@@ -169,6 +228,7 @@ async function ocrPdf(buffer, pages = null) {
   return withTmp(async (dir) => {
     const pdf = path.join(dir, "in.pdf");
     await fsp.writeFile(pdf, buffer);
+    if (!(await hasPdftoppm())) return ocrPdfJs(buffer, pages, d, dir, deadline);
     if (!pages) {                                   // nombre de pages connu → pas de tentatives inutiles
       try { const n = parseInt(/^Pages:\s+(\d+)/m.exec((await run(CFG.PDFINFO, [pdf], { timeout: 10000 })).stdout)?.[1], 10); if (n > 0) list = list.filter((p) => p <= n); } catch { /* pdfinfo absent : on tente quand même */ }
     }
@@ -181,7 +241,7 @@ async function ocrPdf(buffer, pages = null) {
       } catch (e) { if (e && e.code === "ENOENT") missingTool = true; return null; }
       try {
         if (Date.now() > deadline) { budgetHit = true; return null; }
-        const r = await ocrFile(`${base}.png`, d.langs);
+        const r = await ocrFile(`${base}.png`, d);
         return r.hasText ? { page: p, text: r.text } : null;
       } catch { return null; } finally { fsp.rm(`${base}.png`, { force: true }).catch(() => {}); }
     }));
@@ -190,4 +250,40 @@ async function ocrPdf(buffer, pages = null) {
   });
 }
 
-module.exports = { isAvailable, ocrImage, ocrPdf, parseTsv, config: CFG };
+let pdftoppmOk;
+async function hasPdftoppm() {
+  if (pdftoppmOk !== undefined) return pdftoppmOk;
+  try { await run(CFG.PDFTOPPM, ["-v"], { timeout: 5000 }); pdftoppmOk = true; } catch (e) { pdftoppmOk = !(e && e.code === "ENOENT"); }
+  return pdftoppmOk;
+}
+
+/** Rendu des pages avec pdfjs-dist + @napi-rs/canvas (sans poppler) puis OCR. */
+async function ocrPdfJs(buffer, pages, d, dir, deadline) {
+  let pdfjs, createCanvas;
+  try { pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs"); ({ createCanvas } = require("@napi-rs/canvas")); }
+  catch { return { available: false, reason: "lecture des pages scannées indisponible (npm i pdfjs-dist @napi-rs/canvas, ou installer poppler-utils)" }; }
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, disableFontFace: true, isEvalSupported: false, verbosity: 0 }).promise;
+  const out = []; let budgetHit = false;
+  try {
+    let list = (pages ? pages.slice() : Array.from({ length: doc.numPages }, (_, i) => i + 1)).filter((p) => Number.isInteger(p) && p > 0 && p <= doc.numPages);
+    const truncated = list.length > CFG.MAX_PDF_PAGES;
+    list = list.slice(0, CFG.MAX_PDF_PAGES);
+    for (const p of list) {
+      if (Date.now() > deadline) { budgetHit = true; break; }
+      const f = path.join(dir, `p${p}.png`);
+      try {
+        const page = await doc.getPage(p);
+        const vp = page.getViewport({ scale: CFG.PDF_DPI / 72 });
+        const canvas = createCanvas(Math.ceil(vp.width), Math.ceil(vp.height));
+        await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp, canvas }).promise;
+        await fsp.writeFile(f, canvas.toBuffer("image/png"));
+        page.cleanup();
+        const r = await ocrFile(f, d);
+        if (r.hasText) out.push({ page: p, text: r.text });
+      } catch { /* page illisible : on continue */ } finally { fsp.rm(f, { force: true }).catch(() => {}); }
+    }
+    return { available: true, pages: out, truncated: truncated || budgetHit };
+  } finally { try { await doc.destroy(); } catch {} }
+}
+
+module.exports = { isAvailable, engineInfo, ocrImage, ocrPdf, parseTsv, filterJsData, config: CFG };

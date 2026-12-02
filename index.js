@@ -4365,6 +4365,7 @@ function stripInlineImages(text) {
 const sharpLib = tryRequire("sharp");
 const lubaOcr = tryRequire("./luba-ocr.js");   // OCR local (Tesseract) : images + PDF scannés — voir luba-ocr.js
 const OCR_IMAGES_ENABLED = String(process.env.OCR_IMAGES ?? "1") !== "0";
+if (lubaOcr && OCR_IMAGES_ENABLED) lubaOcr.engineInfo().then((i) => logger.info(i, i.ocr ? "OCR : moteur prêt (images et PDF scannés)" : "OCR indisponible : les images repartent vers le modèle de vision")).catch(() => {});
 const FILE_KINDS_LABEL = "images, PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), texte et code";
 
 function zipEntries(buf) {
