@@ -4363,6 +4363,8 @@ function stripInlineImages(text) {
 // les documents sont insérés dans le prompt (Mwamba ET Ngandu). Le texte extrait est conservé pour les questions suivantes.
 
 const sharpLib = tryRequire("sharp");
+const lubaOcr = tryRequire("./luba-ocr.js");   // OCR local (Tesseract) : images + PDF scannés — voir luba-ocr.js
+const OCR_IMAGES_ENABLED = String(process.env.OCR_IMAGES ?? "1") !== "0";
 const FILE_KINDS_LABEL = "images, PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), texte et code";
 
 function zipEntries(buf) {
@@ -4440,6 +4442,7 @@ async function pdfToText(buf) {
   try {
     const pages = Math.min(doc.numPages, envInt("MAX_PDF_PAGES", 60));
     let out = "";
+    const pageTexts = [];
     for (let i = 1; i <= pages && out.length < CONFIG.LIMITS.MAX_DOC_CHARS * 1.2; i++) {
       const tc = await (await doc.getPage(i)).getTextContent();
       let line = "", lastY = null;
@@ -4450,8 +4453,9 @@ async function pdfToText(buf) {
         line += it.str; lastY = y;
       }
       out += `\n[Page ${i}]\n${line.trim()}`;
+      pageTexts.push(line.trim());
     }
-    return { text: out.trim(), pages: doc.numPages, note: doc.numPages > pages ? `Seules les ${pages} premières pages ont été lues.` : "" };
+    return { text: out.trim(), pageTexts, pages: doc.numPages, note: doc.numPages > pages ? `Seules les ${pages} premières pages ont été lues.` : "" };
   } finally { try { await doc.destroy(); } catch {} }
 }
 
@@ -4477,6 +4481,23 @@ function classifyUpload(f) {
 
 const safeFileName = (n) => String(n || "fichier").replace(/[\u0000-\u001F<>\[\]]/g, "").replace(/\s+/g, " ").trim().slice(0, 100) || "fichier";
 
+/** Image → { doc } (texte lu), { rejected } (aucun texte) ou { fallback:true } (OCR indisponible : l'ancienne voie « vision » reste active). */
+async function ocrImageToDoc(buffer, name) {
+  if (!OCR_IMAGES_ENABLED || !lubaOcr) return { fallback: true };
+  const r = await lubaOcr.ocrImage(buffer);
+  if (!r.available) return { fallback: true };
+  if (r.error) return { rejected: { name, reason: `${r.error} — réessaie avec une image plus nette` } };
+  if (!r.hasText) return { rejected: { name, reason: "aucun texte trouvé" } };
+  const cap = CONFIG.LIMITS.MAX_DOC_CHARS, truncated = r.text.length > cap;
+  return { doc: { name, kind: "image", pages: null, chars: r.text.length, text: truncated ? r.text.slice(0, cap) : r.text, truncated, note: "texte et nombres lus par OCR dans l'image" } };
+}
+/** Message clair quand RIEN d'exploitable n'a été trouvé (« aucun texte trouvé » prioritaire). */
+function nothingReadableMessage(rejected) {
+  const r0 = rejected[0];
+  if (rejected.every((r) => r.reason === "aucun texte trouvé")) return rejected.length === 1 ? `Aucun texte trouvé dans « ${r0.name} ».` : `Aucun texte trouvé dans ces ${rejected.length} fichiers.`;
+  return `Je n'ai pas pu lire « ${r0.name} » : ${r0.reason}. Formats acceptés : ${FILE_KINDS_LABEL}.`;
+}
+
 async function extractDocument(f, kind) {
   const name = safeFileName(f.originalname);
   let text = "", pages = null, note = "";
@@ -4488,7 +4509,24 @@ async function extractDocument(f, kind) {
   } else if (kind === "docx") text = docxToText(f.buffer);
   else if (kind === "xlsx") text = xlsxToText(f.buffer);
   else if (kind === "pptx") text = pptxToText(f.buffer);
-  else if (kind === "pdf") { const r = await pdfToText(f.buffer); text = r.text; pages = r.pages || null; note = r.note || ""; if (!text && !note) note = "PDF sans texte exploitable (scanné ?). Envoie des captures d'écran des pages comme images."; }
+  else if (kind === "pdf") {
+    const r = await pdfToText(f.buffer); text = r.text; pages = r.pages || null; note = r.note || "";
+    // Pages sans texte (PDF scanné) → OCR local de ces pages uniquement.
+    if (lubaOcr && OCR_IMAGES_ENABLED) {
+      const total = r.pageTexts ? r.pageTexts.length : 0;
+      const empty = []; (r.pageTexts || []).forEach((t, i) => { if (t.replace(/\s+/g, "").length < 20) empty.push(i + 1); });
+      if (total === 0 || empty.length) {
+        const o = await lubaOcr.ocrPdf(f.buffer, total ? empty : null);
+        if (o.available && o.pages.length) {
+          const byPage = new Map(o.pages.map((p) => [p.page, p.text]));
+          if (total) text = r.pageTexts.map((t, i) => `[Page ${i + 1}]\n${byPage.get(i + 1) || t}`).join("\n");
+          else text = o.pages.map((p) => `[Page ${p.page}]\n${p.text}`).join("\n");
+          note = `${total ? "pages sans texte" : "PDF scanné"} lu(es) par OCR${o.truncated ? " (seules les premières pages ont été lues)" : ""}`;
+        } else if (o.available && !text.replace(/\[Page \d+\]/g, "").trim()) { text = ""; note = "aucun texte trouvé"; }
+      }
+    }
+    if (!text && !note) note = "aucun texte trouvé";
+  }
   text = text.replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{4,}/g, "\n\n\n");
   const cap = CONFIG.LIMITS.MAX_DOC_CHARS;
   const truncated = text.length > cap;
@@ -4519,7 +4557,10 @@ async function processUploads(files) {
     if (c.kind === "image") {
       if (images.length >= CONFIG.LIMITS.MAX_IMAGES_PER_REQUEST) { rejected.push({ name, reason: `maximum ${CONFIG.LIMITS.MAX_IMAGES_PER_REQUEST} images par message` }); continue; }
       if (f.buffer.length > CONFIG.LIMITS.MAX_IMAGE_SIZE_MB * 1024 * 1024) { rejected.push({ name, reason: `image trop lourde (max ${CONFIG.LIMITS.MAX_IMAGE_SIZE_MB} Mo)` }); continue; }
-      images.push(await prepareImage(f)); continue;
+      const oc = await ocrImageToDoc(f.buffer, name);
+      if (oc.doc) { docs.push(oc.doc); docChars += oc.doc.text.length; continue; }
+      if (oc.rejected) { rejected.push(oc.rejected); continue; }
+      images.push(await prepareImage(f)); continue;   // OCR indisponible → vision comme avant
     }
     if (c.kind === "legacy_office") { rejected.push({ name, reason: "ancien format Office : enregistre-le en .docx / .xlsx / .pptx" }); continue; }
     if (c.kind === "unsupported" || c.kind === "empty") { rejected.push({ name, reason: c.kind === "empty" ? "fichier vide" : "format non pris en charge" }); continue; }
@@ -4527,18 +4568,19 @@ async function processUploads(files) {
     try {
       const d = await extractDocument(f, c.kind);
       if (!d.text && !d.note) d.note = "aucun texte trouvé";
+      if (!d.text && d.note === "aucun texte trouvé") { rejected.push({ name, reason: "aucun texte trouvé" }); continue; }
       if (docChars + d.text.length > CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS) { const room = Math.max(0, CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS - docChars); d.text = d.text.slice(0, room); d.truncated = true; }
       docChars += d.text.length;
       docs.push(d);
     } catch (e) { rejected.push({ name, reason: `lecture impossible (${String(e.message || e).slice(0, 80)})` }); }
   }
   if (!images.length && !docs.some((d) => d.text) && rejected.length) {
-    throw Errors.badRequest("UNSUPPORTED_FILE", `Je n'ai pas pu lire « ${rejected[0].name} » : ${rejected[0].reason}. Formats acceptés : ${FILE_KINDS_LABEL}.`);
+    throw Errors.badRequest("UNSUPPORTED_FILE", nothingReadableMessage(rejected));
   }
   return { images, docs, rejected };
 }
 
-const KIND_LABEL = { pdf: "PDF", docx: "Word", xlsx: "Excel", pptx: "PowerPoint", text: "texte/code" };
+const KIND_LABEL = { image: "image (texte lu par OCR)", pdf: "PDF", docx: "Word", xlsx: "Excel", pptx: "PowerPoint", text: "texte/code" };
 /** Bloc inséré dans le message envoyé au modèle (jamais affiché ni stocké dans la bulle utilisateur). */
 function docBlock(docs, rejected) {
   docs = docs || []; rejected = rejected || [];
@@ -5753,6 +5795,9 @@ async function chatHandler(req, res) {
         const file = { buffer: f.buffer, originalname: f.name };
         const c = classifyUpload(file);
         if (c.kind === "image") {
+          const oc = await ocrImageToDoc(f.buffer, label);
+          if (oc.doc) { if (chars + oc.doc.text.length > CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS) { oc.doc.text = oc.doc.text.slice(0, Math.max(0, CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS - chars)); oc.doc.truncated = true; } chars += oc.doc.text.length; docList.push(oc.doc); continue; }
+          if (oc.rejected) { rejList.push(oc.rejected); continue; }
           const all = (images || []);
           if (all.length >= CONFIG.LIMITS.MAX_IMAGES_PER_REQUEST) { rejList.push({ name: label, reason: `maximum ${CONFIG.LIMITS.MAX_IMAGES_PER_REQUEST} images par message` }); continue; }
           images = all.concat([await prepareImage({ buffer: f.buffer, mimetype: toImageMime(f.buffer) })]); continue;
@@ -5761,6 +5806,7 @@ async function chatHandler(req, res) {
         if (c.kind === "unsupported" || c.kind === "empty") { rejList.push({ name: label, reason: c.kind === "empty" ? "fichier vide" : "format non pris en charge" }); continue; }
         const d = await extractDocument(file, c.kind);
         if (!d.text && !d.note) d.note = "aucun texte trouvé";
+        if (!d.text && d.note === "aucun texte trouvé") { rejList.push({ name: label, reason: "aucun texte trouvé" }); continue; }
         if (chars + d.text.length > CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS) { d.text = d.text.slice(0, Math.max(0, CONFIG.LIMITS.MAX_DOC_TOTAL_CHARS - chars)); d.truncated = true; }
         chars += d.text.length; docList.push(d);
       } catch (e) {
@@ -5769,7 +5815,7 @@ async function chatHandler(req, res) {
     }
     if (rawAtt.length > maxAtt) rejList.push({ name: `${rawAtt.length - maxAtt} fichier(s)`, reason: `maximum ${maxAtt} pièces jointes par message` });
     docs = docList.length ? docList : null; rejected = rejList.length ? rejList : null;
-    if (!images && !docList.some((d) => d.text) && rejList.length) throw Errors.badRequest("UNSUPPORTED_FILE", `Je n'ai pas pu lire « ${rejList[0].name} » : ${rejList[0].reason}. Formats acceptés : ${FILE_KINDS_LABEL}.`);
+    if (!images && !docList.some((d) => d.text) && rejList.length) throw Errors.badRequest("UNSUPPORTED_FILE", nothingReadableMessage(rejList));
   }
 
   if (programmerSvc && req.headers["x-timezone"]) programmerSvc.rememberTimezone(req.userId, String(req.headers["x-timezone"])).catch(() => {});
