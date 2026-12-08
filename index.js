@@ -104,6 +104,8 @@ const pino = tryRequire("pino");
 const PromClient = tryRequire("prom-client");
 const IORedis = tryRequire("ioredis");
 const WsLib = tryRequire("ws");
+const controllerModule = tryRequire("./controller.js");
+let controllerSvc = null;
 const firebaseAdmin = tryRequire("firebase-admin");
 const supabaseLib = tryRequire("@supabase/supabase-js");
 // Sources gratuites sans clé (Google News, arXiv, OpenAlex, Deezer…) : actif dès que ./free-sources.js existe.
@@ -531,7 +533,7 @@ const FIREBASE_CONFIG = deepFreeze({
 const ALLOWED_ORIGINS = (envStr("ALLOWED_ORIGINS", "") || "").split(",").map((s) => s.trim()).filter(Boolean);
 if (ALLOWED_ORIGINS.length === 0) {
   ALLOWED_ORIGINS.push(
-    "https://luba.web.app", "https://luba-ia-636.web.app", "https://luba-ia-636.firebaseapp.com",
+    "https://luba.web.app", "https://lubamobile.web.app", "https://luba-ia-636.web.app", "https://luba-ia-636.firebaseapp.com",
     "https://milo-backend-sa1y.onrender.com", "http://localhost:3000", "http://localhost:8080",
     "http://localhost:5173", "http://localhost:4200"
   );
@@ -5290,6 +5292,8 @@ function setupWebSocket(server) {
         if (!live) return reject(socket, 404, "Not Found");
         return live.handleUpgrade(req, socket, head, (ws) => live.emit("connection", ws, req));
       }
+      // Le contrôleur PC possède son propre WebSocket ; son gestionnaire dédié traite ce chemin.
+      if (controllerSvc?.ownsUpgradePath?.(url.pathname)) return;
       if (url.pathname !== "/ws" || !wss) return reject(socket, 404, "Not Found");
       const origin = req.headers.origin;
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return reject(socket, 403, "Forbidden");
@@ -6055,7 +6059,7 @@ function buildApp() {
   app.use(cors ? cors({
     origin: (origin, cb) => cb(null, !origin || ALLOWED_ORIGINS.includes(origin)),
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Timezone", "X-Google-Access-Token", "X-Session-Token", "x-luba-signature", "x-luba-timestamp", "Accept", "Last-Event-ID", "Idempotency-Key", "Content-Range"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Timezone", "X-Google-Access-Token", "X-Session-Token", "x-luba-signature", "x-luba-timestamp", "Accept", "Last-Event-ID", "Idempotency-Key", "Content-Range", "X-Luba-Device-Id", "X-Luba-Device-Secret"],
     exposedHeaders: ["X-Request-Id", "Retry-After", "RateLimit-Remaining"], credentials: true, maxAge: 86400
   }) : (req, res, next) => next());
   // L'API ne sert que du JSON / SSE : aucune ressource ne doit pouvoir être exécutée, intégrée ou mise en cache.
@@ -6084,6 +6088,12 @@ function buildApp() {
 
   const auth = authenticate();
   const authStream = authenticate({ allowQueryToken: true });
+
+  // Luba PC Connector : réutilise strictement l’auth Firebase et la base SQLite existantes.
+  if (controllerSvc) {
+    try { controllerSvc.mount(app, auth, rateLimit("API")); }
+    catch (e) { logger.error({ err: e.message }, "[PC Connector] montage des routes échoué"); }
+  }
 
   // ----- Publiques -----
   app.get("/", (_req, res) => res.json({ name: "Luba AI Pro", version: CONFIG.VERSION, company: "HIKLON TECHNOLOGIES", status: "ok", programmer: programmerSvc ? { active: true, version: programmerMod.VERSION } : { active: false, reason: programmerInitError || "non initialisé" } }));   // [LUBA PROGRAMMER] preuve de déploiement lisible sans authentification
@@ -6287,6 +6297,16 @@ async function bootstrap({ listen = true } = {}) {
   initSupabase();
   await db.open();
   await repo.recoverOrphans();
+  if (controllerModule?.createController) {
+    try {
+      controllerSvc = controllerModule.createController({ express, db, verifyToken, llm: lubaEngineLlm, logger, allowedOrigins: ALLOWED_ORIGINS });
+      await controllerSvc.init();
+      logger.info({ version: controllerSvc.VERSION }, "[PC Connector] système initialisé");
+    } catch (e) {
+      controllerSvc = null;
+      logger.error({ err: e.message }, "[PC Connector] désactivé : initialisation impossible");
+    }
+  }
   if (programmerMod) {   // [LUBA PROGRAMMER] crée ses tables dans LA MÊME base, démarre le scheduler ; une erreur désactive le module, jamais Milo
     try { const svc = programmerMod.createProgrammer({ db, logger, Errors }); if (await svc.start()) programmerSvc = svc; else programmerInitError = "désactivé (PROGRAMMER_ENABLED=false)"; }
     catch (e) { programmerInitError = `initialisation échouée : ${e.message}`; logger.error({ err: e.message }, "Luba Programmer : initialisation échouée (Milo continue sans lui)"); }
@@ -6314,6 +6334,7 @@ async function bootstrap({ listen = true } = {}) {
   server.timeout = 0;
   server.on("error", (e) => { logger.fatal({ err: e.message }, "erreur serveur HTTP"); process.exit(1); });
   if (legacy?.setupLubaLiveWebSocket) { try { legacy.setupLubaLiveWebSocket(server); } catch (e) { logger.warn({ err: e.message }, "Luba Live indisponible"); } }
+  if (controllerSvc) { try { controllerSvc.attach(server); } catch (e) { logger.error({ err: e.message }, "[PC Connector] WebSocket indisponible"); } }
   setupWebSocket(server);
   await new Promise((resolve) => server.listen(CONFIG.PORT, CONFIG.HOST, resolve));
   logger.info(`Serveur prêt sur ${CONFIG.HOST}:${CONFIG.PORT}`);
@@ -6356,6 +6377,7 @@ async function shutdown(signal, code = 0) {
     if (server) { server.close(); server.closeIdleConnections?.(); }
     await runManager.drain(CONFIG.TIMEOUTS.SHUTDOWN_DRAIN_MS);    // les réponses en cours se terminent (ou sont sauvegardées en partiel)
     syncHub.closeAll();
+    try { await controllerSvc?.close(); } catch {}
     try { wss?.close(); } catch {}
     server?.closeAllConnections?.();
     await mirrorWorker.tick().catch(() => {});
