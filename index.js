@@ -4912,6 +4912,22 @@ const chat = {
           return;
         }
       }
+      if (controllerSvc?.handleChatMessage && !run.images?.length && !run.docs?.length) {   // [LUBA PC] « mon PC est connecté ? », « batterie ? », « éteins le PC »… : exécuté pour de vrai sur le PC lié, jamais simulé
+        const pcx = await settle(controllerSvc.handleChatMessage({ userId: run.userId, message: run.message, channel: run.channel || "web" }), 115000, null);
+        if (pcx && pcx.reply) {
+          emit.token(pcx.reply);
+          if (speech) { const tail = speech.flush?.(); if (tail) run.token(tail); }
+          await repo.finalizeMessage({ userId: run.userId, convId: run.convId, idx: run.assistantIdx, content: pcx.reply, status: "final",
+            metadata: { providerUsed: "luba-pc", model: "pc-controller", tier: run.tier, intent: "PC_CONTROL", language: run.language, elapsedMs: now() - startedAt, pcControl: { action: pcx.action || null } } });
+          const result = { conversationId: run.convId, runId: run.id, messageId: msgKey(run.convId, run.assistantIdx), isNewConversation: Boolean(run.isNew), reply: pcx.reply, text: pcx.reply, error: false, degraded: false,
+            providerUsed: "luba-pc", model: "pc-controller", modelTier: run.tier, visionEnabled: false, intent: "PC_CONTROL", language: run.language, elapsedMs: now() - startedAt, queueMs: run.queueMs,
+            suggestions: [], sources: [], toolCallTrace: [], usage: { prompt: 0, completion: 0 }, images: [], media: { images: [], videos: [] }, pcControl: { action: pcx.action || null } };
+          run.push("done", result);
+          run.finish("done", result);
+          repo.updateRun(run.id, { status: run.status, finished_at: now(), provider: "luba-pc", model: "pc-controller", ttft_ms: 0, tokens_out: 0 }).catch(() => {});
+          return;
+        }
+      }
       const hasImages = Boolean(run.images && run.images.length);
       const pre = legacy?.preRouteIntent ? (() => { try { return legacy.preRouteIntent(run.message); } catch { return null; } })() : null;
       const intent = refineIntent(pre?.intent && pre.intent !== "GENERAL" ? pre.intent : quickIntent(run.message), run.message, { hasDocs: Boolean(run.docs?.length) });
