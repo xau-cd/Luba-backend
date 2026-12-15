@@ -106,6 +106,7 @@ const IORedis = tryRequire("ioredis");
 const WsLib = tryRequire("ws");
 const controllerModule = tryRequire("./controller.js");
 let controllerSvc = null;
+let codeAssistSvc = null;   // Luba Code : correction minimale + explication des erreurs (terminal Windows)
 const firebaseAdmin = tryRequire("firebase-admin");
 const supabaseLib = tryRequire("@supabase/supabase-js");
 // Sources gratuites sans clé (Google News, arXiv, OpenAlex, Deezer…) : actif dès que ./free-sources.js existe.
@@ -6111,6 +6112,12 @@ function buildApp() {
     catch (e) { logger.error({ err: e.message }, "[PC Connector] montage des routes échoué"); }
   }
 
+  // Luba Code : « Demander à Luba de corriger » / « Expliquer l'erreur » (terminal de l'éditeur)
+  if (codeAssistSvc) {
+    app.post("/api/code/fix", auth, rateLimit("API"), codeAssistSvc.fix);
+    app.post("/api/code/explain", auth, rateLimit("API"), codeAssistSvc.explain);
+  }
+
   // ----- Publiques -----
   app.get("/", (_req, res) => res.json({ name: "Luba AI Pro", version: CONFIG.VERSION, company: "HIKLON TECHNOLOGIES", status: "ok", programmer: programmerSvc ? { active: true, version: programmerMod.VERSION } : { active: false, reason: programmerInitError || "non initialisé" } }));   // [LUBA PROGRAMMER] preuve de déploiement lisible sans authentification
   app.get("/api/health", wrap(async (req, res) => {
@@ -6323,6 +6330,10 @@ async function bootstrap({ listen = true } = {}) {
       logger.error({ err: e.message }, "[PC Connector] désactivé : initialisation impossible");
     }
   }
+  try {   // Luba Code : correction minimale des erreurs (fichier code-assist.js à côté de index.js)
+    codeAssistSvc = require("./code-assist").createCodeAssist({ llm: lubaEngineLlm, logger });
+    logger.info("[Luba Code] assistance du terminal active");
+  } catch (e) { codeAssistSvc = null; logger.warn({ err: e.message }, "[Luba Code] assistance du terminal désactivée"); }
   if (programmerMod) {   // [LUBA PROGRAMMER] crée ses tables dans LA MÊME base, démarre le scheduler ; une erreur désactive le module, jamais Milo
     try { const svc = programmerMod.createProgrammer({ db, logger, Errors }); if (await svc.start()) programmerSvc = svc; else programmerInitError = "désactivé (PROGRAMMER_ENABLED=false)"; }
     catch (e) { programmerInitError = `initialisation échouée : ${e.message}`; logger.error({ err: e.message }, "Luba Programmer : initialisation échouée (Milo continue sans lui)"); }
