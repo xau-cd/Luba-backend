@@ -8,7 +8,7 @@
 const LEVEL = Object.freeze({ SIMPLE: "simple", STANDARD: "standard", HEAVY: "lourd" });
 
 const PROFILES = Object.freeze({
-  simple:   Object.freeze({ effort: "low",    totalMs: 75000,  prompt: "" }),
+  simple:   Object.freeze({ effort: "medium",    totalMs: 75000,  prompt: "" }),
   standard: Object.freeze({ effort: "medium", totalMs: 120000, prompt: "[ANALYSE] Si la demande porte sur une personne, une chose peu connue, des vidéos ou des faits à vérifier, utilise les outils de recherche disponibles AVANT de répondre. Ne devine pas qui est quelqu'un : si les résultats ne permettent pas de l'identifier, dis-le et demande une précision." }),
   lourd:    Object.freeze({ effort: "high",   totalMs: 180000, prompt: "" })
 });
