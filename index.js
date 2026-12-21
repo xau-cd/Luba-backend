@@ -1344,7 +1344,7 @@ const repo = {
   /** Contexte LLM : derniers messages « finaux », dans l'ordre idx. */
   async getContext(convId, limit) {
     const rows = await db.all(
-      `SELECT role, content, idx FROM messages
+      `SELECT role, content, idx, metadata FROM messages
        WHERE session_id = ? AND status IN ('final','interrupted') AND role IN ('user','assistant') AND content <> ''
        ORDER BY idx DESC LIMIT ?`, [convId, limit]);
     return rows.reverse();
@@ -4760,10 +4760,15 @@ class SpeechSanitizer {
   }
 }
 
+// [EXAUCÉ PC] ajouté au prompt quand le message passe par le chat normal (bouton PC éteint)
+const NO_PC_PROMPT = "[RÈGLE] Ne parle jamais, de ta propre initiative ou en réponse, du contrôle ou de la manipulation à distance d'un PC par toi (ni « Manipuler PC », ni contrôleur, ni mode ou bouton PC, ni connexion de l'ordinateur). Ne propose pas d'agir sur l'ordinateur de l'utilisateur et ne prétends jamais l'avoir fait. Les questions ordinaires sur les ordinateurs (matériel, logiciels, code, dépannage) se traitent normalement.";
+
 // ---------- Historique compact : récent in extenso, ancien résumé (conversations longues sans erreur) ----------
 function buildHistory(rows, userIdx, { live = false } = {}) {
   const GALLERY = "[Galerie d'images affichée à l'utilisateur]";
-  const prior = rows.filter((r) => r.idx < userIdx).map((r) => {
+  // [EXAUCÉ PC] bouton éteint : les échanges du mode PC (question + réponse) ne sont pas montrés au modèle
+  const isPc = (r) => Boolean(r) && r.role === "assistant" && String(typeof r.metadata === "string" ? r.metadata : JSON.stringify(r.metadata || {})).includes('"PC_CONTROL"');
+  const prior = rows.filter((r, i) => r.idx < userIdx && !isPc(r) && !(r.role === "user" && isPc(rows[i + 1]))).map((r) => {
     const clean = String(r.content || "").replace(/\u200B/g, "").trim();
     return { ...r, content: clean || (r.role === "assistant" && String(r.content || "").includes("\u200B") ? GALLERY : "") };
   }).filter((r) => r.content);
@@ -4838,7 +4843,7 @@ async function imageOnlyAnswer({ q, ctx, emit, signal }) {
 
 const chat = {
   /** Admission + persistance idempotente + mise en file. Retourne immédiatement (aucun appel LLM ici). */
-  async start({ userId, role, firebaseUid, convId, message, clientMsgId = null, tier = "v100", images = null, docs = null, rejected = null, googleAccessToken = null, channel = "web", skipQuota = false, knownNew = false }) {
+  async start({ userId, role, firebaseUid, convId, message, clientMsgId = null, tier = "v100", images = null, docs = null, rejected = null, googleAccessToken = null, channel = "web", skipQuota = false, knownNew = false, pcMode = false }) {
     const { created } = await repo.ensureConversation(userId, convId, { firebaseUid });
 
     // SYNC CLOUD : si cette conversation existe dans Firestore (SQLite vidé / autre instance), on la restaure AVANT d'y ajouter
@@ -4891,7 +4896,7 @@ const chat = {
       await repo.insertRun({ runId, userId, convId, userIdx: userMsg.idx, assistantIdx: asst.idx, tier: LUBA_TIER, lane });
       const run = runManager.submit({
         id: runId, userId, firebaseUid, role, convId, userIdx: userMsg.idx, assistantIdx: asst.idx,
-        tier: LUBA_TIER, mode: route.mode, lane, message, images, docs, rejected, live: isLiveChannel(channel), googleAccessToken, channel, skipQuota, language: detectLanguage(message), isNew: created
+        tier: LUBA_TIER, mode: route.mode, lane, message, images, docs, rejected, live: isLiveChannel(channel), googleAccessToken, channel, skipQuota, pcMode, language: detectLanguage(message), isNew: created
       }, reservation);
       if (docs?.length) repo.saveAttachments(userId, convId, userMsg.idx, docs).catch((e) => logger.warn({ err: e.message }, "pièces jointes non conservées"));
       return { duplicate: false, run, userMessage: userMsg, assistantMessage: asst, created };
@@ -4943,7 +4948,7 @@ const chat = {
 
     try {
       emit.status("preparing", { language: run.language });
-      if (programmerSvc && !run.images?.length && !run.docs?.length) {   // [EXAUCÉ PROGRAMMER] intention explicite de rappel : enregistrée pour de vrai, jamais simulée
+      if (!run.pcMode && programmerSvc && !run.images?.length && !run.docs?.length) {   // [EXAUCÉ PROGRAMMER] intention explicite de rappel : enregistrée pour de vrai, jamais simulée
         const prg = await settle(programmerSvc.handleChatMessage({ userId: run.userId, convId: run.convId, message: run.message, channel: run.channel || "web" }), 8000, null);
         if (prg && prg.reply) {
           emit.token(prg.reply);
@@ -4959,9 +4964,14 @@ const chat = {
           return;
         }
       }
-      if (controllerSvc?.handleChatMessage && !run.images?.length && !run.docs?.length) {   // [EXAUCÉ PC] « mon PC est connecté ? », « batterie ? », « éteins le PC »… : exécuté pour de vrai sur le PC lié, jamais simulé
-        const pcx = await settle(controllerSvc.handleChatMessage({ userId: run.userId, message: run.message, channel: run.channel || "web" }), 115000, null);
-        if (pcx && pcx.reply) {
+      if (run.pcMode) {   // bouton activé : le message va UNIQUEMENT au PC, jamais au modèle de chat   // [EXAUCÉ PC] « mon PC est connecté ? », « batterie ? », « éteins le PC »… : exécuté pour de vrai sur le PC lié, jamais simulé
+        const hasFiles = Boolean(run.images?.length || run.docs?.length || run.rejected?.length);
+        let pcx = null;
+        if (hasFiles) pcx = { action: "attachments", reply: "Le mode PC est activé : il ne traite pas les pièces jointes. Désactive le bouton PC pour me les envoyer." };
+        else if (controllerSvc?.handleChatMessage) pcx = await settle(controllerSvc.handleChatMessage({ userId: run.userId, message: run.message, pcOnly: true }), 115000, null);
+        else pcx = { action: "unavailable", reply: "La commande du PC est indisponible pour le moment." };
+        if (!pcx?.reply) pcx = { action: "not_executed", reply: "Le mode PC est activé : je n’ai pas pu traiter cette demande sur ton PC. Envoie une commande courte sur une seule ligne, ou désactive le bouton PC pour discuter." };
+        {
           emit.token(pcx.reply);
           if (speech) { const tail = speech.flush?.(); if (tail) run.token(tail); }
           await repo.finalizeMessage({ userId: run.userId, convId: run.convId, idx: run.assistantIdx, content: pcx.reply, status: "final",
@@ -5027,6 +5037,7 @@ const chat = {
       const hist = buildHistory(ctxRows, run.userIdx, { live });
       const history = hist.messages;
       let system = (live ? LUBA_LIVE_SYSTEM : reconcileToolRouting(LUBA_SYSTEM_PROMPT, new Set(getToolSchemas().map((t) => t.function.name)))) + `\n\n[LANGUE DÉTECTÉE : ${run.language.toUpperCase()}] → Réponds en ${LANG_NAME[run.language] || "français"}.`;
+      system += `\n\n${NO_PC_PROMPT}`;
       { const pb = await programmerBlockP; if (pb) system += `\n\n${pb}`; }   // [EXAUCÉ PROGRAMMER]
       if (!live && intent === "WEBSITE") system += `\n\n${WEBSITE_PROMPT}`;
       else if (!live && intent === "CODE" && dualMode) system += `\n\n${CODE_PRO_PROMPT}`;
@@ -5944,6 +5955,7 @@ async function chatHandler(req, res) {
     started = await chat.start({
       userId: req.userId, role: req.userRole, firebaseUid: req.firebaseUid, convId, message, clientMsgId, knownNew: isNewRequest,
       images, docs, rejected,
+      pcMode: req.body?.pcMode === true || req.body?.pcMode === "true",   // [EXAUCÉ PC] bouton « PC » de la barre de saisie
       googleAccessToken: req.headers["x-google-access-token"] || null, channel: req.body?.mode === "live" ? "live-http" : stream ? "web-sse" : "web"
     });
   } catch (e) {
