@@ -111,6 +111,7 @@ if (dotenv && typeof dotenv.config === "function") dotenv.config();
 const operationBudgetLib = tryRequire("./llm-operation-budget") || null;
 // Routage automatique « un modèle / deux modèles » + pipeline analyse → exécution → vérification (module pur, appels LLM injectés).
 const lubaPipeline = tryRequire("./luba-pipeline") || null;
+const lubaSources = require("./luba-sources");     // sources prioritaires, pertinence, profils YouTube
 const lubaProfiles = require("./luba-profiles");   // niveaux simple / standard / lourd
 
 const path = require("path");
@@ -3375,15 +3376,22 @@ const engines = () => [
 async function fastSearch(q, n) {
   const errors = [];
   for (const [name, fn] of engines()) {
-    try { const r = await fn(q, n); if (r.length) return { provider: name, results: r.slice(0, n), errors }; }
+    try { const r = await fn(q, n); if (r.length) return { provider: name, results: lubaSources.prioritize(r).slice(0, n), errors }; }
     catch (e) { errors.push(`${name}: ${e.message}`); }
   }
   return { provider: null, results: [], errors };
 }
 /** Fournisseurs vus par net.js : moteurs ci-dessus + GDELT (actualités) ; Google News / OpenAlex / Crossref / arXiv viennent de free-sources.js. */
+/** Recherche par mots-clés : interroge TOUS les moteurs disponibles en même temps et fusionne (aucun site exclu). */
+async function broadSearch(q, n = 10) {
+  const all = await Promise.all(engines().map(([, fn]) => settle(Promise.resolve().then(() => fn(q, n)), 4000, [])));
+  const merged = [];
+  for (let i = 0; i < n; i++) for (const list of all) if (list?.[i]) merged.push(list[i]);   // un résultat de chaque moteur à tour de rôle
+  return merged;
+}
 function netProviders() {
   const PRIORITY = { openserp: 5, serper: 5, tavily: 5, brave: 5, duckduckgo: 30, wikipedia: 80 };
-  const list = engines().map(([name, fn]) => lubaNetMod.wrapEngine(name, fn, { priority: PRIORITY[name] }));
+  const list = engines().map(([name, fn]) => lubaNetMod.wrapEngine(name, async (q, n) => lubaSources.prioritize(await fn(q, n)), { priority: PRIORITY[name] }));
   // GDELT vit dans le module héritage (portée fermée) : appel via `legacy`, résolu au moment de la recherche, et format { results, error } → tableau.
   list.push(lubaNetMod.wrapEngine("gdelt", async (q, n) => {
     if (typeof legacy?.searchGdelt !== "function") return [];   // module héritage absent ou pas encore chargé
@@ -3486,7 +3494,7 @@ const fitResult = (r, max = 7600) => {
 const wctx = (ctx) => ({ ws: webSession(ctx?.userId), run: ctx ? (ctx.webRun ||= new WebRun()) : new WebRun() });
 const fail = (e) => ({ success: false, error: String(e?.message || e).slice(0, 240) });
 
-const CITE_RULES = "RÈGLES DE CITATION : ne présente comme « consultée » QUE une page de `pages` (opened=true) ; numérote-la [n] d'après `cite`. Les entrées `results` avec opened=false sont des « Sources supplémentaires » : liens trouvés, NON lus. Signale `limitations`, `contradictions` et `open_errors`. N'invente ni URL, ni date, ni auteur, ni citation. Format : Réponse · Analyse · Sources consultées · Sources supplémentaires · Fiabilité.";
+const CITE_RULES = "RÈGLES DE CITATION : ne présente comme « consultée » QUE une page de `pages` (opened=true) ; numérote-la [n] d'après `cite`. Les entrées `results` avec opened=false sont des « Sources supplémentaires » : liens trouvés, NON lus. Signale `limitations`, `contradictions` et `open_errors`. N'invente ni URL, ni date, ni auteur, ni citation. N'écris PAS de liste de sources dans ta réponse : l'application affiche elle-même les icônes des pages consultées.";
 
 /** Pipeline unique web_fast / web_slow : net.js cherche, classe, OUVRE réellement les pages (loadPage = protections SSRF) et recoupe. */
 async function runWebResearchCore(mode, args, ctx) {
@@ -3652,7 +3660,7 @@ async function webRunHandler(req, res) {
   else if (["open", "web_open"].includes(action)) out = await WEB_TOOLS.web_open.exec({ url: b.url, ref: b.ref }, ctx);
   else if (["click", "web_click"].includes(action)) out = await WEB_TOOLS.web_click.exec({ page_id: b.page_id || b.pageId, link_id: b.link_id ?? b.linkId, link_text: b.link_text }, ctx);
   else throw Errors.badRequest("INVALID_ACTION", "Action inconnue (fast, slow, open, click).");
-  res.json({ success: out.success !== false, action, query: out.query || null, reply: webReply(out), sources: ctx.webRun.sources(), additional_sources: ctx.webRun.additional(), opened_count: ctx.webRun.opened.size, pageId: out.page_id || out.pages?.[0]?.page_id || null });
+  res.json({ success: out.success !== false, action, query: out.query || null, reply: webReply(out), sources: ctx.webRun.sources(), additional_sources: [], opened_count: ctx.webRun.opened.size, pageId: out.page_id || out.pages?.[0]?.page_id || null });
 }
 
 const mdSourceLink = (s) => `[${cleanName(s.name) || s.domain || "source"}](${mdUrl(s.url)})`;
@@ -3777,14 +3785,6 @@ async function ytSearchYoutubei(q, n) {
     thumbnail: v.thumbnails?.[v.thumbnails.length - 1]?.url || null, duration: txtOf(v.duration) || null, views: txtOf(v.view_count) || null, publishedAt: txtOf(v.published) || null
   }));
 }
-async function ytSearchApiKey(q, n) {
-  const key = process.env.YOUTUBE_API_KEY;
-  if (!key) throw new Error("YOUTUBE_API_KEY absente");
-  const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=${n}&q=${encodeURIComponent(q)}&key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const d = await res.json();
-  return (d.items || []).filter((i) => i.id?.videoId).map((i) => ytVideo({ videoId: i.id.videoId, title: decodeEntities(i.snippet?.title || ""), channel: i.snippet?.channelTitle, thumbnail: i.snippet?.thumbnails?.high?.url, publishedAt: i.snippet?.publishedAt }));
-}
 async function ytSearchViaEngines(q, n) {
   const r = await fastSearch(`site:youtube.com/watch ${q}`, 10);
   const out = [], seen = new Set();
@@ -3797,9 +3797,20 @@ async function ytSearchViaEngines(q, n) {
   }
   return out;
 }
+async function searchYoutubeChannels(q) {
+  try {
+    const yt = await getYoutubeClient();
+    const r = await withTimeout(yt.search(q, { type: "channel" }), 6000, null, "youtubei");
+    const list = (r?.channels || r?.results || []).map((c) => ({ name: txtOf(c.author?.name) || txtOf(c.title), id: c.id || c.author?.id })).filter((c) => c.name && /^UC/.test(c.id || "")).slice(0, 5);
+    if (list.length) return list.map((c) => ({ name: c.name, url: `https://www.youtube.com/channel/${c.id}` }));
+  } catch { /* on essaie la méthode suivante */ }
+  const r = await fastSearch(`site:youtube.com ${q} chaîne`, 8);
+  return r.results.filter((x) => /youtube\.com\/(@[^/?]+|channel\/UC|c\/|user\/)/i.test(x.url)).map((x) => ({ name: x.title.replace(/\s*-\s*YouTube\s*$/i, ""), url: x.url }));
+}
+
 async function searchYoutubeVideos(q, n) {
   const errors = [];
-  for (const [name, fn] of [["youtubei", ytSearchYoutubei], ["youtube_api", ytSearchApiKey], ["engines", ytSearchViaEngines]]) {
+  for (const [name, fn] of [["youtubei", ytSearchYoutubei], ["engines", ytSearchViaEngines]]) {
     try { const v = await fn(q, n); if (v.length) return { provider: name, videos: v, errors }; }
     catch (e) { errors.push(`${name}: ${String(e.message || e).slice(0, 120)}`); }
   }
@@ -5051,11 +5062,21 @@ const chat = {
 
       // Tout ce qui est facultatif est BORNÉ dans le temps et ne peut jamais bloquer la réponse.
       const programmerBlockP = programmerSvc ? settle(programmerSvc.contextBlock(run.userId, { live }), 1200, "") : Promise.resolve("");   // [EXAUCÉ PROGRAMMER]
-      const [ctxRows, memoryBlock, mod, enrichment] = await Promise.all([
+      const searchable = !live && !hasImages && !run.docs?.length && level !== "lourd" && intent !== "SMALLTALK";
+      const entityName = searchable ? lubaSources.extractEntity(run.message) : null;
+      const searchQuery = searchable ? entityName || lubaSources.keywordQuery(run.message) : null;
+      const [ctxRows, memoryBlock, mod, enrichment, found] = await Promise.all([
         repo.getContext(run.convId, live ? 12 : CONFIG.LIMITS.MAX_CONTEXT_MESSAGES + 4),
         settle(repo.memoryBlock(run.userId), 1500, ""),
         live ? Promise.resolve(moderateLocal(run.message)) : settle(moderateRemote(run.message), 2500, { safe: true }),
-        wantsEnrich ? settle(legacy.enrichContextWithIntent(intent, run.message, entity, new Map()), 4500, null) : Promise.resolve(null)
+        wantsEnrich ? settle(legacy.enrichContextWithIntent(intent, run.message, entity, new Map()), 4500, null) : Promise.resolve(null),
+        searchQuery ? settle(lubaSources.lookup(searchQuery, run.message, {
+          isEntity: Boolean(entityName),
+          open: async (url) => loadPage(url, webSession(run.userId)),
+          search: (q) => broadSearch(q),
+          channels: searchYoutubeChannels,
+          videos: async (q) => (await searchYoutubeVideos(q, 8)).videos
+        }), 9000, null) : Promise.resolve(null)
       ]);
       if (signal.aborted) throw abortError(run.cancelReason || "aborted");
       if (!mod.safe) {
@@ -5100,6 +5121,8 @@ const chat = {
       if (intent && intent !== "GENERAL" && intent !== "SMALLTALK") system += `\n\n[DOMAINE DÉTECTÉ : ${intent}]`;
       if (run.outImages.length) system += `\n\n[IMAGES : ${run.outImages.length} image(s) seront affichées automatiquement. Ne mentionne PAS les URLs.]`;
       let userContent = enrichment?.contextData ? `${run.message}\n\n[CONTEXTE ENRICHI — NE PAS CITER CES SOURCES]\n${enrichment.contextData}` : run.message;
+      if (found) userContent += `\n\n${found.context}`;
+      if (found?.videos.length) emit.videos(found.videos);
       if (run.docs?.length || run.rejected?.length) userContent += `\n\n${docBlock(run.docs, run.rejected)}`;
       const messages = [{ role: "system", content: system }, ...history, { role: "user", content: userContent }];
 
@@ -5246,17 +5269,17 @@ const chat = {
       // Publicité (facultative, 1,5 s max) — même comportement qu'en v16.5
       let ad = null;
       if (adPromise) ad = await adPromise;
-      const srcList = mergeSources(ctx.webRun.sources(), sourceList([...sources]));   // pages consultées d'abord (nom + domaine + icône)
+      const srcList = mergeSources(found?.opened, lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // UNIQUEMENT les pages réellement ouvertes
       let footer = "";
       if (ad?.imageUrl) {
         const title = String(ad.title || "Sponsorisé").replace(/[[\]]/g, "");
         footer += `\n\n${ad.clickUrl ? `[![${title}](${ad.imageUrl})](${ad.clickUrl})` : `![${title}](${ad.imageUrl})`}`;
         run.push("ad", { ad });
       }
-      const extraList = ctx.webRun.additional(5);     // trouvées mais NON ouvertes : jamais mélangées aux sources consultées
       if (srcList.length && !live && !out.imageOnly) footer += `\n\n---\n\n**Sources :** ${srcList.map(mdSourceLink).join(" · ")}`;
-      if (extraList.length && !live && !out.imageOnly) footer += `${srcList.length ? "\n\n" : "\n\n---\n\n"}**Sources supplémentaires (non ouvertes) :** ${extraList.map(mdSourceLink).join(" · ")}`;
-      if (srcList.length || extraList.length) run.push("sources", { sources: srcList, additional_sources: extraList });
+      if (srcList.length) run.push("sources", { sources: srcList, additional_sources: [] });
+      if (found?.channel && !live) footer += `\n\n**Profil YouTube :** ${mdSourceLink(found.channel)}`;
+      if (found?.videos.length && !live) footer += `\n\n**Vidéos :**\n${found.videos.map((v) => `- ${mdSourceLink({ name: v.title, url: v.url })}`).join("\n")}`;
       if (sug.suggestions.length) run.push("suggestions", { suggestions: sug.suggestions });
       if (footer) run.token(footer);
 
@@ -7902,7 +7925,6 @@ const FEATURES = Object.freeze({
   cerebras:             Boolean(process.env.CEREBRAS_API_KEY),
   hmac:                 Boolean(process.env.HMAC_SECRET),
   sandbox:              Boolean(process.env.CODE_SANDBOX_PROVIDER || "piston"),
-  youtube_api:          Boolean(process.env.YOUTUBE_API_KEY),
   resend:               Boolean(process.env.RESEND_API_KEY),
   smtp:                 Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
   whatsapp_encryption:  Boolean(process.env.WHATSAPP_ENCRYPTION_KEY && process.env.WHATSAPP_ENCRYPTION_IV),
@@ -11975,31 +11997,6 @@ async function searchYouTubeYoutubei(query, limit = 5) {
   }
 }
 
-async function searchYouTubeApiKey(query, limit = 5) {
-  const apiKey = process.env.YOUTUBE_API_KEY;
-  if (!apiKey) return { videos: [] };
-
-  try {
-    const resp = await axios.get("https://www.googleapis.com/youtube/v3/search", {
-      params: { part: "snippet", type: "video", maxResults: limit, q: query, key: apiKey },
-      timeout: 8000
-    });
-
-    const videos = (resp.data?.items || []).map((item) => ({
-      videoId: item.id?.videoId,
-      title: decodeXmlEntities(item.snippet?.title || ""),
-      channel: item.snippet?.channelTitle || null,
-      thumbnail: item.snippet?.thumbnails?.high?.url || null,
-      publishedAt: item.snippet?.publishedAt || null,
-      url: item.id?.videoId ? `https://www.youtube.com/watch?v=${item.id.videoId}` : null
-    })).filter((v) => v.videoId);
-
-    return { videos };
-  } catch (e) {
-    return { videos: [] };
-  }
-}
-
 async function searchYouTubeFallbackDDG(query, limit = 5) {
   try {
     const ddg = await searchDuckDuckGo(`site:youtube.com ${query}`, { maxResults: limit * 2 });
@@ -12029,11 +12026,6 @@ async function searchYouTube(query) {
   if (youtubei) {
     const r = await searchYouTubeYoutubei(cleanQuery);
     if (r.videos.length > 0) return { ...r, provider: "youtubei" };
-  }
-
-  if (process.env.YOUTUBE_API_KEY) {
-    const r = await searchYouTubeApiKey(cleanQuery);
-    if (r.videos.length > 0) return { ...r, provider: "youtube_api" };
   }
 
   const r = await searchYouTubeFallbackDDG(cleanQuery);
