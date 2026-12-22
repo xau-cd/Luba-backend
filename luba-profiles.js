@@ -8,8 +8,8 @@
 const LEVEL = Object.freeze({ SIMPLE: "simple", STANDARD: "standard", HEAVY: "lourd" });
 
 const PROFILES = Object.freeze({
-  simple:   Object.freeze({ effort: "medium",    totalMs: 75000,  prompt: "" }),
-  standard: Object.freeze({ effort: "medium", totalMs: 120000, prompt: "[ANALYSE] Si la demande porte sur une personne, une chose peu connue, des vidéos ou des faits à vérifier, utilise les outils de recherche disponibles AVANT de répondre. Ne devine pas qui est quelqu'un : si les résultats ne permettent pas de l'identifier, dis-le et demande une précision." }),
+  simple:   Object.freeze({ effort: "medium", totalMs: 75000,  prompt: "[RÉPONSE SIMPLE] Lis chaque mot avant de répondre : repère les dates (hier, aujourd'hui, demain), les négations et les pièges. Une action passée ne change pas une quantité donnée au présent. Réponds directement, brièvement, au format demandé." }),
+  standard: Object.freeze({ effort: "medium", totalMs: 120000, prompt: "[ANALYSE] Si la demande porte sur une personne, une marque, une chose peu connue, des vidéos ou des faits à vérifier, appuie-toi sur le dossier de recherche fourni et sur les outils de recherche AVANT de répondre. Ne devine jamais qui est quelqu'un : si plusieurs personnes portent ce nom, présente les plus probables et demande laquelle. Écris les noms en gras dans la phrase, sans retour à la ligne avant ni après." }),
   lourd:    Object.freeze({ effort: "high",   totalMs: 180000, prompt: "" })
 });
 

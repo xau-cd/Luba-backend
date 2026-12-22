@@ -120,4 +120,4 @@ async function lookup(name, message, { search, videos, channels, open, isEntity 
   return { name, context, opened, read, channel, videos: clips };
 }
 
-module.exports = { PRIORITY, isPriority, prioritize, relevant, extractEntity, sameName, lookup, keywordQuery, UNSURE_RE, matching, pickPages };
+module.exports = { PRIORITY, isPriority, prioritize, relevant, extractEntity, sameName, lookup, keywordQuery, UNSURE_RE, tokens, matching, pickPages };
