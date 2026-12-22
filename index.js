@@ -5064,7 +5064,14 @@ const chat = {
       const programmerBlockP = programmerSvc ? settle(programmerSvc.contextBlock(run.userId, { live }), 1200, "") : Promise.resolve("");   // [EXAUCÉ PROGRAMMER]
       const searchable = !live && !hasImages && !run.docs?.length && level !== "lourd" && intent !== "SMALLTALK";
       const entityName = searchable ? lubaSources.extractEntity(run.message) : null;
-      const searchQuery = searchable ? entityName || lubaSources.keywordQuery(run.message) : null;
+      let previous = null;
+      if (searchable && !entityName && String(run.message).length < 80) {   // relance courte : on relit le dernier échange
+        const rows = await settle(repo.getContext(run.convId, 4), 1500, []);
+        const before = rows.filter((r) => r.idx < run.userIdx);
+        const lastA = [...before].reverse().find((r) => r.role === "assistant"), lastU = [...before].reverse().find((r) => r.role === "user");
+        if (lastA && lastU) previous = { user: String(lastU.content || "").slice(0, 120), assistant: String(lastA.content || "").slice(0, 600) };
+      }
+      const searchQuery = searchable ? entityName || lubaSources.keywordQuery(run.message, previous) : null;
       const [ctxRows, memoryBlock, mod, enrichment, found] = await Promise.all([
         repo.getContext(run.convId, live ? 12 : CONFIG.LIMITS.MAX_CONTEXT_MESSAGES + 4),
         settle(repo.memoryBlock(run.userId), 1500, ""),
@@ -5076,7 +5083,7 @@ const chat = {
           search: (q) => broadSearch(q),
           channels: searchYoutubeChannels,
           videos: async (q) => (await searchYoutubeVideos(q, 8)).videos
-        }), 9000, null) : Promise.resolve(null)
+        }), 10000, null) : Promise.resolve(null)
       ]);
       if (signal.aborted) throw abortError(run.cancelReason || "aborted");
       if (!mod.safe) {
@@ -5260,16 +5267,17 @@ const chat = {
         ? settle(Promise.resolve().then(() => legacy.getAd({ slot: "chat_below", userId: run.userId })), 1500, null)   // [PERF] lancée avant l'attente de l'image
         : null;
       let guaranteed = null;
-      if (imagePromise) {
+      const unsure = lubaSources.UNSURE_RE.test(String(out.text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/’/g, "'").toLowerCase());   // « je n'ai rien trouvé » : pas d'images sans rapport
+      if (imagePromise && !unsure) {
         guaranteed = await settle(imagePromise, Math.max(500, Math.min(3000, deadlineAt - now())), null);
         if (guaranteed?.images?.length) emit.images(guaranteed.images);
       }
-      const imageUrls = [...new Set(run.outImages.map((i) => i?.url || i).filter((u) => typeof u === "string"))].slice(0, out.imageOnly ? CONFIG.IMAGES_ONLY.COUNT : 3);
+      const imageUrls = unsure && !out.imageOnly ? [] : [...new Set(run.outImages.map((i) => i?.url || i).filter((u) => typeof u === "string"))].slice(0, out.imageOnly ? CONFIG.IMAGES_ONLY.COUNT : 3);
 
       // Publicité (facultative, 1,5 s max) — même comportement qu'en v16.5
       let ad = null;
       if (adPromise) ad = await adPromise;
-      const srcList = mergeSources(found?.opened, lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // UNIQUEMENT les pages réellement ouvertes
+      const srcList = mergeSources(found?.opened, envBool("SOURCES_SHOW_READ", true) ? found?.read : [], lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // pages ouvertes + extraits lus par le modèle
       let footer = "";
       if (ad?.imageUrl) {
         const title = String(ad.title || "Sponsorisé").replace(/[[\]]/g, "");
@@ -16804,6 +16812,7 @@ async function bootstrap() {
   await bootstrapPart1();
 
   server = app.listen(CONFIG.PORT, CONFIG.HOST, () => {
+    getYoutubeClient().catch(() => {});   // chauffe le client YouTube : la 1re recherche de vidéos ne paie plus le démarrage
     global.__luba_server = server;
     logger.info(`Serveur ${CONFIG.AGENT_NAME} v${CONFIG.VERSION} démarré sur ${CONFIG.HOST}:${CONFIG.PORT}`);
   });
