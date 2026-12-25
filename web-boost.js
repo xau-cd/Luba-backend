@@ -274,6 +274,22 @@ const githubRepos = (q, n, { sort = "stars", language = "" } = {}) => memo(`gh|r
     _stars: r.stargazers_count, _forks: r.forks_count, _lang: r.language || null, _topics: (r.topics || []).slice(0, 6)
   }));
 });
+// Profils et organisations : l'outil ne cherchait QUE des dépôts, donc un profil comme « xau-cd » restait introuvable.
+const GH_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const githubUser = (login) => !GH_LOGIN.test(login) ? Promise.resolve(null) : memo(`gh|u|${login}`, 15 * 60e3, async () => {
+  let u; try { u = await http("github_user", `https://api.github.com/users/${enc(login)}`, { headers: ghHeaders() }); } catch (e) { if (e.status === 404) return null; throw e; }
+  if (!u?.login) return null;
+  const repos = await http("github_user", `https://api.github.com/users/${enc(u.login)}/repos?sort=pushed&per_page=6`, { headers: ghHeaders() }).catch(() => []);
+  return {
+    login: u.login, type: u.type, name: u.name || null, bio: cut(u.bio || "", 300), company: u.company || null, location: u.location || null, blog: u.blog || null, url: u.html_url,
+    publicRepos: u.public_repos, followers: u.followers, createdAt: iso(u.created_at),
+    repositories: (Array.isArray(repos) ? repos : []).map((r) => ({ name: r.name, url: r.html_url, description: cut(r.description || "", 160), stars: r.stargazers_count, language: r.language || null, lastPush: iso(r.pushed_at) }))
+  };
+});
+const githubUsers = (q, n) => memo(`gh|us|${n}|${q}`, 15 * 60e3, async () => {
+  const d = await http("github", `https://api.github.com/search/users?q=${enc(q)}+in:login+in:name&per_page=${n}`, { headers: ghHeaders(), gapMs: 1500 });
+  return (d.items || []).map((u) => ({ login: u.login, type: u.type, url: u.html_url }));
+});
 const githubIssues = (q, n) => memo(`gh|i|${n}|${q}`, 15 * 60e3, async () => {
   const d = await http("github", `https://api.github.com/search/issues?q=${enc(q)}&per_page=${n}`, { headers: ghHeaders(), gapMs: 1500 });
   return (d.items || []).map((i) => ({
@@ -481,13 +497,17 @@ defTool("search_stackexchange", "Questions/réponses techniques (Stack Overflow,
     return { success: true, query: q, site, count: rows.length, questions: rows.map((r) => ({ title: r.title, url: r.url, score: r._score, answers: r._answers, tags: r._tags, createdAt: r.publishedAt, acceptedAnswer: answers.get(r._accepted) || null })), note: "Réponses de la communauté : vérifier la version du logiciel et la date avant d'appliquer." };
   });
 
-defTool("search_github", "GitHub : dépôts open source (étoiles, langage, licence, dernière activité) ou issues/PR. Pour trouver une bibliothèque, un outil, un bug connu.",
-  { query: Q("Mots-clés"), type: { type: "string", enum: ["repositories", "issues"], description: "Dépôts (défaut) ou issues/PR" }, sort: { type: "string", enum: ["stars", "updated", "best-match"], description: "Tri des dépôts (défaut stars)" }, language: { type: "string", description: "Langage de programmation (dépôts)" }, limit: LIM(8, 5) }, ["query"], "github",
+defTool("search_github", "GitHub : PROFILS et organisations (compte exact + ses dépôts), dépôts open source (étoiles, langage, licence, dernière activité) ou issues/PR. Pour trouver un compte, une bibliothèque, un outil, un bug connu. Un nom d'utilisateur comme « xau-cd » est un profil : il est vérifié directement.",
+  { query: Q("Mots-clés"), type: { type: "string", enum: ["repositories", "issues", "users"], description: "Dépôts + profil exact (défaut), issues/PR, ou profils/organisations" }, sort: { type: "string", enum: ["stars", "updated", "best-match"], description: "Tri des dépôts (défaut stars)" }, language: { type: "string", description: "Langage de programmation (dépôts)" }, limit: LIM(8, 5) }, ["query"], "github",
   async (a) => {
     const q = need(a.query), n = clampInt(a.limit, 5, 1, 8);
     if (a.type === "issues") { const rows = await githubIssues(q, n); return { success: true, query: q, type: "issues", count: rows.length, items: publicRows(rows) }; }
-    const rows = await githubRepos(q, n, { sort: a.sort, language: cut(a.language || "", 30) });
-    return { success: true, query: q, type: "repositories", count: rows.length, repositories: rows.map((r) => ({ name: r.title, url: r.url, description: r.snippet, stars: r._stars, forks: r._forks, language: r._lang, topics: r._topics, lastPush: r.publishedAt })) };
+    const handles = [...new Set([q, q.replace(/\s+/g, "-"), q.replace(/[\s_.-]+/g, "")])].filter((h) => GH_LOGIN.test(h)).slice(0, 3);
+    const [profiles, users] = await Promise.all([Promise.all(handles.map((h) => githubUser(h).catch(() => null))), githubUsers(q, n).catch(() => [])]);
+    const profile = profiles.find(Boolean) || null;
+    if (a.type === "users") return { success: true, query: q, type: "users", profile, similarUsers: users };
+    const rows = await githubRepos(q, n, { sort: a.sort, language: cut(a.language || "", 30) }).catch((e) => { if (profile || users.length) return []; throw e; });
+    return { success: true, query: q, type: "repositories", profile, similarUsers: users, count: rows.length, repositories: rows.map((r) => ({ name: r.title, url: r.url, description: r.snippet, stars: r._stars, forks: r._forks, language: r._lang, topics: r._topics, lastPush: r.publishedAt })) };
   });
 
 defTool("wayback_lookup", "Internet Archive (Wayback Machine) : retrouve la copie archivée d'une page supprimée, inaccessible ou modifiée. Renvoie l'URL de la copie, à lire ensuite avec web_open.",
