@@ -2,8 +2,10 @@
 // Moteur de recherche d'Exaucé : comprendre la demande → interroger plusieurs sources EN PARALLÈLE → classer → lire les meilleures pages
 // → extraire les passages utiles → fournir au modèle un dossier propre, plus des cartes vidéo cliquables.
 const S = require("./luba-sources");
+const { rankViral } = require("./luba-viral");
 
 const norm = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const hostName = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return "web"; } };
 const within = (fn, ms, fallback) => new Promise((ok) => {
   const t = setTimeout(() => ok(fallback), ms);
   Promise.resolve().then(fn).then((v) => { clearTimeout(t); ok(v ?? fallback); }, () => { clearTimeout(t); ok(fallback); });
@@ -29,13 +31,13 @@ function rewrites(query, isEntity) {
   return [...new Set(out)].filter((x) => x !== q).slice(0, 5);
 }
 
-function variants(query, isEntity, message, sites = []) {
+function variants(query, isEntity, message, sites = []) {   // plateformes citées : requêtes « site: » AJOUTÉES (le web entier reste exploré)
   const n = norm(`${message} ${query}`);
   const out = [query];
-  for (const d of sites.slice(0, 2)) out.push(`${query} site:${d}`);                          // plateforme citée : requête AJOUTÉE, jamais seule
+  for (const d of sites.slice(0, 3)) out.push(`${query} site:${d}`);                          // plateforme citée : requête AJOUTÉE, jamais seule
   if (isEntity && query.split(/\s+/).length > 1) out.push(`"${query}"`);                       // expression exacte : bien plus précis pour un nom propre
   for (const [re, sites] of HINTS) if (re.test(n)) { out.push(`${query} site:${sites[0]}`); break; }
-  return [...new Set(out)].slice(0, 4);
+  return [...new Set(out)].slice(0, 5);
 }
 
 /** Passages les plus utiles : phrases contenant le plus de mots de la requête (dans l'ordre du texte). */
@@ -94,11 +96,11 @@ async function research(query, message, { search, open, wiki, channels, videos, 
   ]);
 
   const opened = [], read = [], lines = [];
-  for (const d of hits || []) { opened.push({ name: d.title, url: d.url }); lines.push(`- PAGE DIRECTE (${new URL(d.url).hostname.replace(/^www\./, "")}) « ${d.title} » : ${d.text}`); }
+  for (const d of hits || []) { opened.push({ name: d.title, url: d.url }); lines.push(`- PAGE DIRECTE (${hostName(d.url)}) « ${d.title} » : ${d.text}`); }
   if (wk?.summary) { opened.push({ name: wk.title, url: wk.url }); lines.push(`- FICHE WIKIPÉDIA « ${wk.title} » : ${String(wk.summary).slice(0, 700)}`); }
   web.results.forEach((r, i) => {
     const p = web.pages[i];
-    if (p?.text) { opened.push({ name: p.title || r.title, url: p.url || r.url }); lines.push(`- PAGE LUE (${new URL(r.url).hostname.replace(/^www\./, "")}) « ${r.title} » : ${excerpt(p.text, query, i < 3 ? 700 : 400)}`); }
+    if (p?.text) { opened.push({ name: p.title || r.title, url: p.url || r.url }); lines.push(`- PAGE LUE (${hostName(r.url)}) « ${r.title} » : ${excerpt(p.text, query, i < 3 ? 700 : 400)}`); }
     else { read.push({ name: r.title, url: r.url }); lines.push(`- Extrait (page non ouverte) « ${r.title} » : ${String(r.snippet || "").slice(0, 220)}`); }
   });
   const near = (wk?.candidates || []).filter((t) => t && norm(t) !== norm(wk.title)).slice(0, 4);
@@ -107,7 +109,7 @@ async function research(query, message, { search, open, wiki, channels, videos, 
   const channel = (chans || []).find((c) => c.url && S.sameName(c.name, query)) || null;
   const want = S.tokens(query, 2);
   const creator = Boolean(channel) || VIDEO_ASK.test(norm(message)) || /\b(chanteu|rappeu|artiste|youtubeu|youtubeus|musicien|compositeu|humoriste|influenceu|createu|streameu)/.test(norm(`${wk?.summary || ""} ${web.results.map((r) => r.snippet).join(" ")}`));
-  const clips = creator ? (vids || []).filter((v) => { const t = new Set(S.tokens(`${v.title} ${v.channel || ""}`, 2)); return want.every((w) => t.has(w)) || S.sameName(v.channel, query); }).slice(0, 4) : [];
+  const clips = creator ? rankViral([vids], query, { tokens: (x) => S.tokens(x, 2), sameName: S.sameName, n: 4 }) : [];   // les 4 plus virales et pertinentes
   if (channel) lines.push(`- Chaîne YouTube officielle probable : ${channel.name}`);
   clips.forEach((v) => lines.push(`- Vidéo trouvée : « ${v.title} » (${v.channel || "?"}) — affichée sous la réponse`));
 

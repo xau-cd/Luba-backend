@@ -28,8 +28,12 @@ const tokens = (s, min = 3) => [...new Set(norm(s).split(/[^a-z0-9]+/).filter((w
 const SMALL = new Set("le la les de du des un une et ou en au aux ce ces il on tu je me te se ne ni si sa ses mon ton ma ta est c d l j m n s t y a ok oui non merci svp stp bonjour bonsoir salut hello hey yes thanks super cool bien daccord dac".split(" "));
 
 /** N'affiche que les sources liées à la question (ou, à défaut, aux noms propres de la réponse). */
+const safeDecode = (u) => { try { return decodeURIComponent(String(u || "")); } catch { return String(u || ""); } };   // une URL mal encodée ne doit jamais faire échouer une réponse
 function relevant(list, question, answer = "") {
-  const match = (words) => (list || []).filter((s) => { const t = new Set(tokens(`${s.name || s.title || ""} ${decodeURIComponent(String(s.url || "").replace(/%(?![0-9a-f]{2})/gi, ""))}`)); return words.some((w) => t.has(w)); });
+  try { return relevantUnsafe(list, question, answer); } catch { return list || []; }
+}
+function relevantUnsafe(list, question, answer = "") {
+  const match = (words) => (list || []).filter((s) => { const t = new Set(tokens(`${s.name || s.title || ""} ${safeDecode(s.url)}`)); return words.some((w) => t.has(w)); });
   const q = tokens(question);
   const hit = q.length ? match(q) : [];
   if (hit.length) return prioritize(hit);
@@ -41,7 +45,7 @@ function relevant(list, question, answer = "") {
 function matching(rows, query) {
   const q = tokens(query, 2), need = Math.min(2, q.length), seen = new Set();
   return (rows || []).filter((r) => {
-    const t = new Set(tokens(`${r.title || ""} ${r.url} ${r.snippet || ""}`));
+    const t = new Set(tokens(`${r.title || ""} ${r.url} ${r.snippet || ""}`, 2));
     if (!need || seen.has(r.url) || q.filter((w) => t.has(w)).length < need) return false;
     seen.add(r.url); return true;
   });
@@ -56,6 +60,14 @@ function pickPages(rows, max = 5) {
   const chosen = new Set([...first, ...others]);
   for (const r of uniq) { if (chosen.size >= max) break; chosen.add(r); }
   return uniq.filter((r) => chosen.has(r));
+}
+
+// « X sur GitHub » : la plateforme est un INDICE (requête ajoutée), jamais une limite — la recherche reste ouverte à tout le web.
+const PLATFORMS = { "x.com": "x.com", telegram: "t.me", bluesky: "bsky.app", hackernews: "news.ycombinator.com", devto: "dev.to", mastodon: "mastodon.social", github: "github.com", gitlab: "gitlab.com", npm: "npmjs.com", pypi: "pypi.org", stackoverflow: "stackoverflow.com", reddit: "reddit.com", twitter: "x.com", facebook: "facebook.com", instagram: "instagram.com", tiktok: "tiktok.com", linkedin: "linkedin.com", spotify: "spotify.com", deezer: "deezer.com", netflix: "netflix.com", imdb: "imdb.com", allocine: "allocine.fr", wikipedia: "wikipedia.org", booking: "booking.com", youtube: "youtube.com" };
+function splitPlatform(text) {
+  const sites = [];
+  let out = String(text || "").replace(/\s+(?:sur|on)\s+X\b(?!\w)/g, () => { sites.push("x.com"); return ""; }).replace(/(?:\s+(?:sur|dans|via|depuis|on|in|chez)\s+)?\b(github|gitlab|npm|pypi|stackoverflow|reddit|twitter|facebook|instagram|tiktok|linkedin|spotify|deezer|netflix|imdb|allocine|wikipedia|booking|youtube|telegram|bluesky|mastodon|x\.com)\b/gi, (_, p) => { sites.push(PLATFORMS[p.toLowerCase()]); return ""; }).replace(/\s{2,}/g, " ").trim();
+  return { text: out || String(text || "").trim(), sites: [...new Set(sites)] };
 }
 
 /** « tu connais X », « qui est X », « trouve des vidéos de X sur YouTube » → X (nom d'une personne, marque…). */
@@ -120,4 +132,4 @@ async function lookup(name, message, { search, videos, channels, open, isEntity 
   return { name, context, opened, read, channel, videos: clips };
 }
 
-module.exports = { PRIORITY, isPriority, prioritize, relevant, extractEntity, sameName, lookup, keywordQuery, UNSURE_RE, tokens, matching, pickPages };
+module.exports = { PRIORITY, isPriority, prioritize, relevant, extractEntity, sameName, lookup, keywordQuery, UNSURE_RE, tokens, splitPlatform, matching, pickPages };

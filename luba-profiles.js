@@ -34,4 +34,17 @@ function applyEffort(chain, level) {
   return chain.map((pc) => (/gpt-oss/i.test(pc.model || "") ? { ...pc, reasoningEffort: effort } : pc));
 }
 
-module.exports = { LEVEL, PROFILES, levelFor, applyEffort };
+// Salutations, remerciements, petites phrases : réponse immédiate (modèle le plus rapide, effort minimal, relais après 3,5 s sans réponse).
+const INSTANT_RE = /^(salut|bonjour|bonsoir|coucou|hello|hey|hi|yo|slt|cc|wesh|merci|ok|okay|oui|non|d'?accord|super|cool|top|genial|parfait|bravo|ca va|comment (ca|vas)|tu vas bien|a bientot|bye|au revoir|bonne (nuit|journee|soiree)|quoi de neuf)\b[^?]{0,40}\??$/;
+function isInstant(message = "", intent = "") {
+  const n = normalize(message).trim().replace(/[!.¡]+$/g, "");
+  if (!n || n.length > 60 || /\d/.test(n)) return false;
+  return intent === "SMALLTALK" || INSTANT_RE.test(n);
+}
+/** Modèle le plus rapide en tête, réflexion minimale. */
+function applyInstant(chain) {
+  const fast = (pc) => /gpt-oss-20b|flash-lite|8b/i.test(pc.model || "");
+  return [...chain].sort((a, b) => fast(b) - fast(a)).map((pc) => (/gpt-oss/i.test(pc.model || "") ? { ...pc, reasoningEffort: "low" } : pc));
+}
+
+module.exports = { LEVEL, PROFILES, levelFor, applyEffort, isInstant, applyInstant };

@@ -112,6 +112,8 @@ const operationBudgetLib = tryRequire("./llm-operation-budget") || null;
 // Routage automatique « un modèle / deux modèles » + pipeline analyse → exécution → vérification (module pur, appels LLM injectés).
 const lubaPipeline = tryRequire("./luba-pipeline") || null;
 const lubaResearch = require("./luba-research");   // moteur de recherche : multi-requêtes, classement, extraits, vidéos
+const lubaViral = require("./luba-viral");         // vidéos les plus virales
+const lubaIcons = require("./luba-icons");         // logos intégrés des plateformes
 const lubaDirect = require("./luba-direct");       // profils / dépôts / paquets consultés directement
 const lubaSources = require("./luba-sources");     // sources prioritaires, pertinence, profils YouTube
 const lubaProfiles = require("./luba-profiles");   // niveaux simple / standard / lourd
@@ -452,6 +454,11 @@ const CONFIG = deepFreeze({
       FIRST_TOKEN_MS: envInt("HEAVY_FIRST_TOKEN_MS", 45000),
       IDLE_MS: envInt("HEAVY_IDLE_MS", 90000),
       TOTAL_MS: envInt("HEAVY_TOTAL_MS", 180000)
+    },
+    INSTANT: {   // salutations : si le 1er modèle ne répond pas en 3,5 s, on passe au suivant
+      FIRST_TOKEN_MS: envInt("INSTANT_FIRST_TOKEN_MS", 3500),
+      IDLE_MS: envInt("INSTANT_IDLE_MS", 15000),
+      TOTAL_MS: envInt("INSTANT_TOTAL_MS", 30000)
     },
     LIVE: {
       FIRST_TOKEN_MS: envInt("LIVE_FIRST_TOKEN_MS", 8000),
@@ -2478,7 +2485,7 @@ async function callLLM({ chain, messages, tools, images, lane, signal, deadlineA
   deadlineAt = Math.min(deadlineAt, callStartedAt + CONFIG.LLM_BUDGET.MAX_TOTAL_MS);
   const attemptsMax = Math.max(1, Math.min(6, maxAttempts || CONFIG.LLM_BUDGET.MAX_ATTEMPTS));
   let attemptsUsed = 0;
-  const T = profile === "live" ? CONFIG.TIMEOUTS.LIVE : lane === "heavy" ? CONFIG.TIMEOUTS.HEAVY : CONFIG.TIMEOUTS.LIGHT;
+  const T = profile === "live" ? CONFIG.TIMEOUTS.LIVE : profile === "instant" ? CONFIG.TIMEOUTS.INSTANT : lane === "heavy" ? CONFIG.TIMEOUTS.HEAVY : CONFIG.TIMEOUTS.LIGHT;
   const { healthy, lastResort } = health.rank(chain);
   const order = [...healthy, ...lastResort];
   if (!order.length) throw new AppError("NO_PROVIDER", "Aucun modèle n'est configuré sur ce serveur.", { status: 503 });
@@ -3749,6 +3756,8 @@ const OFFICIAL_ICONS = new Map([
   ["wikipedia.org", "https://www.wikipedia.org/static/favicon/wikipedia.ico"], ["github.com", "https://github.com/favicon.ico"]
 ]);
 function officialIcon(domain) {
+  const own = lubaIcons.iconFor(domain);   // logo intégré (LinkedIn, X, Instagram, Facebook, TikTok, Reddit, Spotify, Netflix, Telegram, Bluesky)
+  if (own) return own;
   const d = String(domain || "").replace(/^www\./, "").toLowerCase();
   const root = d.split(".").slice(-2).join(".");
   return OFFICIAL_ICONS.get(d) || OFFICIAL_ICONS.get(root) || `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(d)}`;
@@ -3790,11 +3799,12 @@ const ytVideo = (o) => ({
   duration: o.duration || null, views: o.views || null, publishedAt: o.publishedAt || null, url: ytWatchUrl(o.videoId), embedUrl: ytEmbedUrl(o.videoId)
 });
 
-async function ytSearchYoutubei(q, n) {
+async function ytSearchYoutubei(q, n, sort = null) {
+  const filters = sort ? { type: "video", sort_by: sort } : { type: "video" };
   let yt = await getYoutubeClient();
   let search;
-  try { search = await withTimeout(yt.search(q, { type: "video" }), 9000, null, "youtubei"); }
-  catch (e) { yt = await getYoutubeClient(true); search = await withTimeout(yt.search(q, { type: "video" }), 9000, null, "youtubei"); }   // session expirée : on recrée le client une fois
+  try { search = await withTimeout(yt.search(q, filters), 9000, null, "youtubei"); }
+  catch (e) { yt = await getYoutubeClient(true); search = await withTimeout(yt.search(q, filters), 9000, null, "youtubei"); }   // session expirée : on recrée le client une fois
   const list = search?.videos || search?.results || [];
   return list.filter((v) => (v?.video_id || v?.id) && /^[A-Za-z0-9_-]{11}$/.test(String(v.video_id || v.id))).slice(0, n).map((v) => ytVideo({
     videoId: v.video_id || v.id, title: txtOf(v.title), channel: txtOf(v.author?.name) || null,
@@ -3826,7 +3836,13 @@ async function searchYoutubeChannels(q) {
 
 async function searchYoutubeVideos(q, n) {
   const errors = [];
-  for (const [name, fn] of [["youtubei", ytSearchYoutubei], ["engines", ytSearchViaEngines]]) {
+  // Vidéos virales : on croise « pertinence » et « les plus vues », puis on classe (vues, fraîcheur, chaîne officielle, hors-sujet exclu).
+  const viral = async (query, count) => {
+    const [rel, top] = await Promise.all([ytSearchYoutubei(query, 20), ytSearchYoutubei(query, 20, "view_count").catch(() => [])]);
+    const ranked = lubaViral.rankViral([rel, top], query, { tokens: (s) => lubaSources.tokens(s, 2), sameName: lubaSources.sameName, n: count });
+    return ranked.length ? ranked : rel.slice(0, count);
+  };
+  for (const [name, fn] of [["youtubei", viral], ["engines", ytSearchViaEngines]]) {
     try { const v = await fn(q, n); if (v.length) return { provider: name, videos: v, errors }; }
     catch (e) { errors.push(`${name}: ${String(e.message || e).slice(0, 120)}`); }
   }
@@ -5063,6 +5079,7 @@ const chat = {
       const bigJob = dualMode || (!live && (["CODE", "WEBSITE", "DOCUMENT"].includes(intent) || run.message.length > 1500 || Boolean(run.docs?.length)));
       const tlane = bigJob ? "heavy" : "light";
       const level = route.level;
+      const instant = !live && level === "simple" && lubaProfiles.isInstant(run.message, intent);   // salutation / petite phrase : réponse immédiate
       const profile = lubaProfiles.PROFILES[level];
       if (!live) deadlineAt = now() + (dualMode ? CONFIG.DUAL.TOTAL_MS : Math.min(bigJob ? CONFIG.TIMEOUTS.HEAVY.TOTAL_MS : envInt(`${level === "standard" ? "STANDARD" : "LIGHT"}_TOTAL_MS`, profile.totalMs), CONFIG.LLM_BUDGET.MAX_TOTAL_MS));
       if (!live && operationBudgetLib?.createOperationBudget) {
@@ -5081,16 +5098,19 @@ const chat = {
       const programmerBlockP = programmerSvc ? settle(programmerSvc.contextBlock(run.userId, { live }), 1200, "") : Promise.resolve("");   // [EXAUCÉ PROGRAMMER]
       const searchable = !live && !hasImages && !run.docs?.length && level !== "lourd" && intent !== "SMALLTALK";
       const entityName = searchable ? lubaSources.extractEntity(run.message) : null;
-      let previous = null;
-      if (searchable && !entityName && String(run.message).length < 80) {   // relance courte : on relit le dernier échange
-        const rows = await settle(repo.getContext(run.convId, 4), 1500, []);
-        const before = rows.filter((r) => r.idx < run.userIdx);
-        const lastA = [...before].reverse().find((r) => r.role === "assistant"), lastU = [...before].reverse().find((r) => r.role === "user");
-        if (lastA && lastU) previous = { user: String(lastU.content || "").slice(0, 120), assistant: String(lastA.content || "").slice(0, 600) };
-      }
-      const rawQuery = searchable ? entityName || lubaSources.keywordQuery(run.message, previous) : null;
-      const sp = rawQuery ? lubaSources.splitPlatform(rawQuery) : { text: null, sites: [] };   // « X sur GitHub » → X + indice github.com
-      const searchQuery = rawQuery ? sp.text : null;
+      let previous = null, rawQuery = null, sp = { text: null, sites: [] }, searchQuery = null, wantSites = [];
+      try {   // la recherche préalable est un BONUS : sa préparation ne doit jamais faire échouer la réponse
+        if (searchable && !entityName && String(run.message).length < 80) {   // relance courte : on relit le dernier échange
+          const rows = await settle(repo.getContext(run.convId, 4), 1500, []);
+          const before = (Array.isArray(rows) ? rows : []).filter((r) => r.idx < run.userIdx);
+          const lastA = [...before].reverse().find((r) => r.role === "assistant"), lastU = [...before].reverse().find((r) => r.role === "user");
+          if (lastA && lastU) previous = { user: String(lastU.content || "").slice(0, 120), assistant: String(lastA.content || "").slice(0, 600) };
+        }
+        rawQuery = searchable ? entityName || lubaSources.keywordQuery(run.message, previous) : null;
+        sp = rawQuery ? lubaSources.splitPlatform(rawQuery) : { text: null, sites: [] };   // « X sur GitHub » → X + indice github.com
+        searchQuery = rawQuery ? sp.text : null;
+        wantSites = sp.sites.length ? sp.sites : (rawQuery && /\b(profil|compte|r[ée]seaux?)\b/i.test(run.message) ? ["linkedin.com", "x.com", "instagram.com"] : []);
+      } catch (e) { logger.warn({ runId: run.id, err: String(e?.message || e) }, "préparation de la recherche ignorée"); searchQuery = null; }
       const [ctxRows, memoryBlock, mod, enrichment, found] = await Promise.all([
         repo.getContext(run.convId, live ? 12 : CONFIG.LIMITS.MAX_CONTEXT_MESSAGES + 4),
         settle(repo.memoryBlock(run.userId), 1500, ""),
@@ -5098,7 +5118,7 @@ const chat = {
         wantsEnrich ? settle(legacy.enrichContextWithIntent(intent, run.message, entity, new Map()), 4500, null) : Promise.resolve(null),
         searchQuery ? settle(lubaResearch.research(searchQuery, run.message, {
           isEntity: Boolean(entityName),
-          sites: sp.sites,
+          sites: wantSites,
           direct: lubaDirect.probe,
           search: (q) => broadSearch(q),
           open: (url) => loadPage(url, webSession(run.userId)),
@@ -5165,6 +5185,7 @@ const chat = {
         if (big.length) chain = big;
       }
       if (envBool("ADAPTIVE_EFFORT", true) && !live && !hasImages) chain = lubaProfiles.applyEffort(chain, level);
+      if (instant && !hasImages) chain = lubaProfiles.applyInstant(chain);
       const ctx = { userId: run.userId, role: run.role, googleAccessToken: run.googleAccessToken, convId: run.convId, webRun: new WebRun(), userMessage: String(run.message || "") };   // [audit] rôle transmis aux outils (permissions Exaucé Engine) · [EXAUCÉ PROGRAMMER] userMessage : garde-fou des actions destructrices
 
       // « On attend jusqu'au bout » : si TOUS les modèles échouent pour une raison passagère (quota, 5xx, réseau, réponse vide),
@@ -5238,7 +5259,7 @@ const chat = {
         out = await answerWithin({
           finalAt: Math.max(run.queuedAt + envInt("ANSWER_MAX_MS", 90000), now() + 20000),
           run, signal, emit, messages, hasImages, operationBudget,
-          request: { chain, lane: tlane, messages, images: run.images && run.images.length ? run.images : null, tools, emit, operationBudget },
+          request: { chain, lane: tlane, messages, images: run.images && run.images.length ? run.images : null, tools, emit, operationBudget, profile: instant ? "instant" : null },
           execute: (call) => executeTool(call, ctx)
         });
       }
@@ -5247,7 +5268,7 @@ const chat = {
           out = await orchestrate({
             chain, lane: live ? run.lane : tlane, messages, images: run.images && run.images.length ? run.images : null, tools,
             executeTool: (call) => executeTool(call, ctx), signal, deadlineAt, emit,
-            profile: live ? "live" : null, maxIterations: live ? CONFIG.AGENT.LIVE_MAX_ITERATIONS : null, toolTimeoutMs: live ? CONFIG.TIMEOUTS.LIVE_TOOL_MS : null,
+            profile: live ? "live" : instant ? "instant" : null, maxIterations: live ? CONFIG.AGENT.LIVE_MAX_ITERATIONS : null, toolTimeoutMs: live ? CONFIG.TIMEOUTS.LIVE_TOOL_MS : null,
             operationBudget
           });
           break;
