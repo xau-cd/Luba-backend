@@ -47,6 +47,52 @@ async function docker(h) {
   return d?.username ? { title: `${d.username} · Docker Hub`, url: `https://hub.docker.com/u/${d.username}`, text: `Compte Docker Hub ${d.username}${d.full_name ? ` — ${d.full_name}` : ""}.` } : null;
 }
 
+// ——— Réseaux sociaux : API publiques sans clé, « au mieux » (certaines plateformes bloquent les serveurs : on retombe alors sur les moteurs) ———
+const html = async (url, headers = {}) => {
+  const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36", "Accept-Language": "fr,en;q=0.8", ...headers }, signal: AbortSignal.timeout(4500) });
+  return r.ok ? r.text() : null;
+};
+const kfmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} k` : String(n ?? "?"));
+async function reddit(h) {
+  const d = (await j(`https://www.reddit.com/user/${encodeURIComponent(h)}/about.json`))?.data;
+  if (d?.name) return { title: `u/${d.name} · Reddit`, url: `https://www.reddit.com/user/${d.name}`, text: cut(`Profil Reddit u/${d.name} : ${kfmt(d.link_karma + d.comment_karma)} de karma, compte créé en ${new Date(d.created_utc * 1000).getFullYear()}. ${d.subreddit?.public_description || ""}`, 400) };
+  const s = (await j(`https://www.reddit.com/r/${encodeURIComponent(h)}/about.json`))?.data;
+  return s?.display_name ? { title: `r/${s.display_name} · Reddit`, url: `https://www.reddit.com/r/${s.display_name}`, text: cut(`Communauté Reddit r/${s.display_name} : ${kfmt(s.subscribers)} membres. ${s.public_description || ""}`, 400) } : null;
+}
+async function bluesky(h) {
+  const actor = h.includes(".") ? h : `${h}.bsky.social`;
+  const d = await j(`https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`);
+  return d?.handle ? { title: `${d.displayName || d.handle} (@${d.handle}) · Bluesky`, url: `https://bsky.app/profile/${d.handle}`, text: cut(`Profil Bluesky @${d.handle} : ${d.description || ""} ${kfmt(d.followersCount)} abonnés, ${d.postsCount} publications.`, 500) } : null;
+}
+async function hackernews(h) {
+  const d = await j(`https://hacker-news.firebaseio.com/v0/user/${encodeURIComponent(h)}.json`);
+  return d?.id ? { title: `${d.id} · Hacker News`, url: `https://news.ycombinator.com/user?id=${d.id}`, text: cut(`Utilisateur Hacker News ${d.id} : ${d.karma} de karma. ${String(d.about || "").replace(/<[^>]+>/g, " ")}`, 400) } : null;
+}
+async function devto(h) {
+  const d = await j(`https://dev.to/api/users/by_username?url=${encodeURIComponent(h)}`);
+  return d?.username ? { title: `${d.name} (@${d.username}) · DEV`, url: `https://dev.to/${d.username}`, text: cut(`Profil DEV @${d.username} — ${d.name}. ${d.summary || ""}`, 400) } : null;
+}
+async function telegram(h) {
+  const t = await html(`https://t.me/${encodeURIComponent(h)}`);
+  const title = t?.match(/<meta property="og:title" content="([^"]*)"/)?.[1], desc = t?.match(/<meta property="og:description" content="([^"]*)"/)?.[1];
+  return title && !/^Telegram: Contact/i.test(title) ? { title: `${title} · Telegram`, url: `https://t.me/${h}`, text: cut(`Canal ou compte Telegram « ${title} » : ${desc || ""}`, 400) } : null;
+}
+async function instagram(h) {
+  const d = (await j(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(h)}`, { "x-ig-app-id": "936619743392459" }))?.data?.user;
+  return d?.username ? { title: `${d.full_name || d.username} (@${d.username}) · Instagram`, url: `https://www.instagram.com/${d.username}/`, text: cut(`Profil Instagram @${d.username}${d.is_verified ? " (certifié)" : ""} : ${d.biography || ""} ${kfmt(d.edge_followed_by?.count)} abonnés, ${d.edge_owner_to_timeline_media?.count ?? "?"} publications.`, 500) } : null;
+}
+async function tiktok(h) {
+  const t = await html(`https://www.tiktok.com/@${encodeURIComponent(h)}`);
+  const m = t?.match(/"uniqueId":"([^"]+)","nickname":"([^"]*)"[\s\S]{0,400}?"signature":"([^"]*)"/), f = t?.match(/"followerCount":(\d+)/);
+  return m ? { title: `${m[2]} (@${m[1]}) · TikTok`, url: `https://www.tiktok.com/@${m[1]}`, text: cut(`Profil TikTok @${m[1]} — ${m[2]}. ${m[3]} ${f ? `${kfmt(+f[1])} abonnés.` : ""}`, 500) } : null;
+}
+async function xcom(h) {
+  const t = await html(`https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(h)}`);
+  const sn = t?.match(/"screen_name":"([^"]+)"/)?.[1], name = t?.match(/"name":"([^"]+)"/)?.[1], desc = t?.match(/"description":"([^"]*)"/)?.[1], fol = t?.match(/"followers_count":(\d+)/)?.[1];
+  return sn ? { title: `${name || sn} (@${sn}) · X`, url: `https://x.com/${sn}`, text: cut(`Profil X @${sn}${name ? ` — ${name}` : ""}. ${desc || ""} ${fol ? `${kfmt(+fol)} abonnés.` : ""}`, 500) } : null;
+}
+const SOCIAL = [["reddit", reddit], ["bsky", bluesky], ["ycombinator", hackernews], ["dev.to", devto], ["t.me", telegram], ["instagram", instagram], ["tiktok", tiktok], ["x.com", xcom], ["twitter", xcom]];
+
 /** query : texte cherché · sites : domaines cités par l'utilisateur (« sur GitHub »). Ne lève jamais d'erreur. */
 async function probe(query, sites = [], message = "") {
   const q = String(query || "").trim();
@@ -62,6 +108,8 @@ async function probe(query, sites = [], message = "") {
   if (identifier && !sites.length || wants("npm")) jobs.push(...hs.slice(0, 2).map(npm));
   if (identifier && !sites.length || wants("pypi")) jobs.push(...hs.slice(0, 2).map(pypi));
   if (identifier && !sites.length) jobs.push(...hs.slice(0, 1).map(docker));
+  const lower = [...new Set(hs.map((h) => h.toLowerCase()))].slice(0, 2);
+  for (const [key, fn] of SOCIAL) if (wants(key)) jobs.push(...lower.map(fn));   // seulement si l'utilisateur cite la plateforme
   const res = (await Promise.all(jobs.map((p) => Promise.resolve(p).catch(() => null)))).flat().filter(Boolean);
   const seen = new Set();
   return res.filter((r) => !seen.has(r.url) && seen.add(r.url)).slice(0, 8).map((r) => ({ ...r, direct: true }));
