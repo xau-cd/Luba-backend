@@ -112,6 +112,7 @@ const operationBudgetLib = tryRequire("./llm-operation-budget") || null;
 // Routage automatique « un modèle / deux modèles » + pipeline analyse → exécution → vérification (module pur, appels LLM injectés).
 const lubaPipeline = tryRequire("./luba-pipeline") || null;
 const lubaResearch = require("./luba-research");   // moteur de recherche : multi-requêtes, classement, extraits, vidéos
+const lubaRetrieval = require("./luba-retrieval");   // routage bayésien + bandit UCB + fusion RRF/BM25
 const lubaKnowledgeMod = require("./luba-knowledge");   // mémoire de connaissances apprises
 const lubaViral = require("./luba-viral");         // vidéos les plus virales
 const lubaIcons = require("./luba-icons");         // logos intégrés des plateformes
@@ -1565,6 +1566,7 @@ const lubaKnowledge = lubaKnowledgeMod.create({   // savoir public appris pendan
   logger,
   mirror: (rec) => (supabaseClient ? supabaseClient.from(process.env.KNOWLEDGE_TABLE || "luba_knowledge").upsert({ id: rec.id, data: rec, updated_at: new Date().toISOString() }) : null)
 });
+lubaRetrieval.init({ dir: path.join(process.env.KNOWLEDGE_DIR || CONFIG.PATHS.DATA, "knowledge") });   // fiabilités et latences apprises, conservées entre les redémarrages
 
 function parseServiceAccount(raw) {
   if (!raw) return null;
@@ -5124,7 +5126,7 @@ const chat = {
         live ? Promise.resolve(moderateLocal(run.message)) : settle(moderateRemote(run.message), 2500, { safe: true }),
         wantsEnrich ? settle(legacy.enrichContextWithIntent(intent, run.message, entity, new Map()), 4500, null) : Promise.resolve(null),
         searchQuery && !(memory?.fresh && envBool("KNOWLEDGE_FAST", true)) ? settle(lubaResearch.research(searchQuery, run.message, {
-          budgetMs: envInt("RESEARCH_BUDGET_MS", 7000),
+          budgetMs: envInt("RESEARCH_BUDGET_MS", 5800),
           isEntity: Boolean(entityName),
           sites: wantSites,
           direct: lubaDirect.probe,
@@ -5133,7 +5135,7 @@ const chat = {
           wiki: wikiCard,
           channels: searchYoutubeChannels,
           videos: async (q) => (await searchYoutubeVideos(q, 10)).videos
-        }), envInt("RESEARCH_BUDGET_MS", 7000) + 1500, null) : Promise.resolve(null)
+        }), envInt("RESEARCH_BUDGET_MS", 5800) + 1200, null) : Promise.resolve(null)
       ]);
       if (signal.aborted) throw abortError(run.cancelReason || "aborted");
       if (!mod.safe) {
@@ -5330,8 +5332,9 @@ const chat = {
       // Publicité (facultative, 1,5 s max) — même comportement qu'en v16.5
       let ad = null;
       if (adPromise) ad = await adPromise;
-      const srcList = mergeSources(found?.opened, lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // pages réellement ouvertes
-      const extraList = envBool("SOURCES_SHOW_READ", true) ? mergeSources(found?.read, memory?.sources).filter((x) => !srcList.some((y) => y.url === x.url)).slice(0, 6) : [];   // extraits lus + mémoire d'Exaucé
+      const withLogo = (l) => (l || []).map((s) => (s.siteUrl ? { ...sourceItem(s.siteUrl, s.name), url: s.url } : s));   // presse : logo du journal, lien vers l'article
+      const srcList = mergeSources(withLogo(found?.opened), lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // pages réellement ouvertes
+      const extraList = envBool("SOURCES_SHOW_READ", true) ? mergeSources(withLogo(found?.read), memory?.sources).filter((x) => !srcList.some((y) => y.url === x.url)).slice(0, 6) : [];   // extraits lus + mémoire d'Exaucé
       let footer = "";
       if (ad?.imageUrl) {
         const title = String(ad.title || "Sponsorisé").replace(/[[\]]/g, "");
@@ -6389,7 +6392,7 @@ function buildApp() {
   }));
   // Mémoire de connaissances : statistiques et export pour entraîner d'autres modèles (jeton METRICS_TOKEN ou accès debug)
   const knowledgeGuard = (req) => { if (!hasDebugAccess(req) && !(CONFIG.METRICS_TOKEN && timingSafeStr(String(req.query.token || req.headers["x-admin-token"] || ""), CONFIG.METRICS_TOKEN))) throw Errors.forbidden("FORBIDDEN", "Accès refusé."); };
-  app.get("/api/knowledge/stats", wrap(async (req, res) => { knowledgeGuard(req); res.json({ success: true, ...lubaKnowledge.stats() }); }));
+  app.get("/api/knowledge/stats", wrap(async (req, res) => { knowledgeGuard(req); res.json({ success: true, ...lubaKnowledge.stats(), retrieval: Object.fromEntries(Object.entries(lubaRetrieval.stats()).map(([id, s]) => [id, { essais: s.n, succes: s.hits, fiabilite: +lubaRetrieval.reliability(id).toFixed(3), latenceMs: Math.round(s.lat) }])) }); }));
   app.get("/api/knowledge/export", wrap(async (req, res) => {   // ?format=jsonl (brut, défaut) ou sft (paires question → réponse)
     knowledgeGuard(req);
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
