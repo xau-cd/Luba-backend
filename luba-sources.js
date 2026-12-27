@@ -33,6 +33,14 @@ function relevant(list, question, answer = "") {
   try { return relevantUnsafe(list, question, answer); } catch { return list || []; }
 }
 function relevantUnsafe(list, question, answer = "") {
+  // Une source est gardée si son titre/adresse partage un mot avec la question OU avec la réponse (mots de 5 lettres et plus).
+  const aw = tokens(String(answer).slice(0, 1500)).filter((w) => w.length >= 5);
+  const qw = tokens(question);
+  const words = [...new Set([...qw, ...aw])];
+  const kept = (list || []).filter((s) => { const t = new Set(tokens(`${s.name || s.title || ""} ${safeDecode(s.url)}`)); return words.some((w) => t.has(w)); });
+  return prioritize(kept.length ? kept : []);
+}
+function relevantStrict(list, question, answer = "") {
   const match = (words) => (list || []).filter((s) => { const t = new Set(tokens(`${s.name || s.title || ""} ${safeDecode(s.url)}`)); return words.some((w) => t.has(w)); });
   const q = tokens(question);
   const hit = q.length ? match(q) : [];

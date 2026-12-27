@@ -112,6 +112,7 @@ const operationBudgetLib = tryRequire("./llm-operation-budget") || null;
 // Routage automatique « un modèle / deux modèles » + pipeline analyse → exécution → vérification (module pur, appels LLM injectés).
 const lubaPipeline = tryRequire("./luba-pipeline") || null;
 const lubaResearch = require("./luba-research");   // moteur de recherche : multi-requêtes, classement, extraits, vidéos
+const lubaKnowledgeMod = require("./luba-knowledge");   // mémoire de connaissances apprises
 const lubaViral = require("./luba-viral");         // vidéos les plus virales
 const lubaIcons = require("./luba-icons");         // logos intégrés des plateformes
 const lubaDirect = require("./luba-direct");       // profils / dépôts / paquets consultés directement
@@ -1559,6 +1560,11 @@ Database.prototype.writerGet = function writerGet(sql, params) { return this.wri
 let firebaseApp = null;
 let firestoreDb = null;
 let supabaseClient = null;
+const lubaKnowledge = lubaKnowledgeMod.create({   // savoir public appris pendant les recherches : réutilisé, exportable pour entraîner d'autres IA
+  dir: path.join(process.env.KNOWLEDGE_DIR || CONFIG.PATHS.DATA, "knowledge"),
+  logger,
+  mirror: (rec) => (supabaseClient ? supabaseClient.from(process.env.KNOWLEDGE_TABLE || "luba_knowledge").upsert({ id: rec.id, data: rec, updated_at: new Date().toISOString() }) : null)
+});
 
 function parseServiceAccount(raw) {
   if (!raw) return null;
@@ -3326,7 +3332,7 @@ function mergeSources(...lists) {
     seen.add(k);
     out.push(s.domain ? s : { ...s, ...sourceItem(s.url, s.name, s.via) });
   }
-  return out.slice(0, 10);
+  return out.slice(0, 12);
 }
 
 // ---------- moteurs de recherche ----------
@@ -5111,12 +5117,14 @@ const chat = {
         searchQuery = rawQuery ? sp.text : null;
         wantSites = sp.sites.length ? sp.sites : (rawQuery && /\b(profil|compte|r[ée]seaux?)\b/i.test(run.message) ? ["linkedin.com", "x.com", "instagram.com"] : []);
       } catch (e) { logger.warn({ runId: run.id, err: String(e?.message || e) }, "préparation de la recherche ignorée"); searchQuery = null; }
+      const memory = searchQuery && envBool("KNOWLEDGE_ENABLED", true) ? lubaKnowledge.recall(searchQuery) : null;   // ce qu'Exaucé a déjà appris
       const [ctxRows, memoryBlock, mod, enrichment, found] = await Promise.all([
         repo.getContext(run.convId, live ? 12 : CONFIG.LIMITS.MAX_CONTEXT_MESSAGES + 4),
         settle(repo.memoryBlock(run.userId), 1500, ""),
         live ? Promise.resolve(moderateLocal(run.message)) : settle(moderateRemote(run.message), 2500, { safe: true }),
         wantsEnrich ? settle(legacy.enrichContextWithIntent(intent, run.message, entity, new Map()), 4500, null) : Promise.resolve(null),
-        searchQuery ? settle(lubaResearch.research(searchQuery, run.message, {
+        searchQuery && !(memory?.fresh && envBool("KNOWLEDGE_FAST", true)) ? settle(lubaResearch.research(searchQuery, run.message, {
+          budgetMs: envInt("RESEARCH_BUDGET_MS", 7000),
           isEntity: Boolean(entityName),
           sites: wantSites,
           direct: lubaDirect.probe,
@@ -5125,7 +5133,7 @@ const chat = {
           wiki: wikiCard,
           channels: searchYoutubeChannels,
           videos: async (q) => (await searchYoutubeVideos(q, 10)).videos
-        }), 14000, null) : Promise.resolve(null)
+        }), envInt("RESEARCH_BUDGET_MS", 7000) + 1500, null) : Promise.resolve(null)
       ]);
       if (signal.aborted) throw abortError(run.cancelReason || "aborted");
       if (!mod.safe) {
@@ -5171,6 +5179,8 @@ const chat = {
       if (run.outImages.length) system += `\n\n[IMAGES : ${run.outImages.length} image(s) seront affichées automatiquement. Ne mentionne PAS les URLs.]`;
       let userContent = enrichment?.contextData ? `${run.message}\n\n[CONTEXTE ENRICHI — NE PAS CITER CES SOURCES]\n${enrichment.contextData}` : run.message;
       if (found) userContent += `\n\n${found.context}`;
+      if (memory) userContent += `\n\n${memory.context}`;
+      if (!found?.videos?.length && memory?.videos?.length && !live) emit.videos(memory.videos.map((v) => ({ ...v, videoId: (String(v.url).match(/[?&]v=([\w-]{11})/) || [])[1] || null, url: v.url })).filter((v) => v.videoId));
       if (found?.videos.length) emit.videos(found.videos);
       if (run.docs?.length || run.rejected?.length) userContent += `\n\n${docBlock(run.docs, run.rejected)}`;
       const messages = [{ role: "system", content: system }, ...history, { role: "user", content: userContent }];
@@ -5320,7 +5330,8 @@ const chat = {
       // Publicité (facultative, 1,5 s max) — même comportement qu'en v16.5
       let ad = null;
       if (adPromise) ad = await adPromise;
-      const srcList = mergeSources(found?.opened, envBool("SOURCES_SHOW_READ", true) ? found?.read : [], lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // pages ouvertes + extraits lus par le modèle
+      const srcList = mergeSources(found?.opened, lubaSources.relevant(ctx.webRun.sources(), run.message, out.text));   // pages réellement ouvertes
+      const extraList = envBool("SOURCES_SHOW_READ", true) ? mergeSources(found?.read, memory?.sources).filter((x) => !srcList.some((y) => y.url === x.url)).slice(0, 6) : [];   // extraits lus + mémoire d'Exaucé
       let footer = "";
       if (ad?.imageUrl) {
         const title = String(ad.title || "Sponsorisé").replace(/[[\]]/g, "");
@@ -5328,7 +5339,11 @@ const chat = {
         run.push("ad", { ad });
       }
       if (srcList.length && !live && !out.imageOnly) footer += `\n\n---\n\n**Sources :** ${srcList.map(mdSourceLink).join(" · ")}`;
-      if (srcList.length) run.push("sources", { sources: srcList, additional_sources: [] });
+      if (extraList.length && !live && !out.imageOnly) footer += `${srcList.length ? "\n\n" : "\n\n---\n\n"}**Sources supplémentaires :** ${extraList.map(mdSourceLink).join(" · ")}`;
+      if (srcList.length || extraList.length) run.push("sources", { sources: srcList, additional_sources: extraList });
+      if (found && !live && envBool("KNOWLEDGE_ENABLED", true) && !lubaSources.UNSURE_RE.test(String(out.text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/’/g, "'").toLowerCase())) {
+        try { lubaKnowledge.learn({ query: searchQuery, kind: entityName ? "entity" : "keywords", answer: memoryBlock ? null : out.text, facts: found.facts || [], sources: mergeSources(found.opened, found.read), videos: found.videos || [], channel: found.channel, lang: run.language }); } catch { /* apprendre ne doit jamais bloquer une réponse */ }   // savoir public uniquement : aucun identifiant d'utilisateur
+      }
       if (found?.channel && !live) footer += `\n\n**Profil YouTube :** ${mdSourceLink(found.channel)}`;
       if (sug.suggestions.length) run.push("suggestions", { suggestions: sug.suggestions });
       if (footer) run.token(footer);
@@ -6371,6 +6386,16 @@ function buildApp() {
     if (!hasDebugAccess(req) && !(CONFIG.METRICS_TOKEN && timingSafeStr(req.query.token || "", CONFIG.METRICS_TOKEN))) throw Errors.forbidden("FORBIDDEN", "Accès refusé.");
     res.setHeader("Content-Type", metrics.registry.contentType);
     res.end(await metrics.registry.metrics);
+  }));
+  // Mémoire de connaissances : statistiques et export pour entraîner d'autres modèles (jeton METRICS_TOKEN ou accès debug)
+  const knowledgeGuard = (req) => { if (!hasDebugAccess(req) && !(CONFIG.METRICS_TOKEN && timingSafeStr(String(req.query.token || req.headers["x-admin-token"] || ""), CONFIG.METRICS_TOKEN))) throw Errors.forbidden("FORBIDDEN", "Accès refusé."); };
+  app.get("/api/knowledge/stats", wrap(async (req, res) => { knowledgeGuard(req); res.json({ success: true, ...lubaKnowledge.stats() }); }));
+  app.get("/api/knowledge/export", wrap(async (req, res) => {   // ?format=jsonl (brut, défaut) ou sft (paires question → réponse)
+    knowledgeGuard(req);
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="exauce-knowledge-${req.query.format === "sft" ? "sft" : "raw"}.jsonl"`);
+    for (const line of lubaKnowledge.exportLines(req.query.format === "sft" ? "sft" : "jsonl")) res.write(`${line}\n`);
+    res.end();
   }));
   app.get("/api/debug", wrap(async (req, res) => {
     if (!hasDebugAccess(req)) throw Errors.forbidden("FORBIDDEN", "Accès refusé.");

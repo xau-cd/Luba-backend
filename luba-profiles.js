@@ -8,9 +8,9 @@
 const LEVEL = Object.freeze({ SIMPLE: "simple", STANDARD: "standard", HEAVY: "lourd" });
 
 const PROFILES = Object.freeze({
-  simple:   Object.freeze({ effort: "medium", totalMs: 75000,  prompt: "[RÉPONSE SIMPLE] Lis chaque mot avant de répondre : repère les dates (hier, aujourd'hui, demain), les négations et les pièges. Une action passée ne change pas une quantité donnée au présent. Réponds directement, brièvement, au format demandé." }),
-  standard: Object.freeze({ effort: "medium", totalMs: 120000, prompt: "[ANALYSE] Si la demande porte sur une personne, une marque, une chose peu connue, des vidéos ou des faits à vérifier, appuie-toi sur le dossier de recherche fourni et sur les outils de recherche AVANT de répondre. Ne devine jamais qui est quelqu'un : si plusieurs personnes portent ce nom, présente les plus probables et demande laquelle. Écris les noms en gras dans la phrase, sans retour à la ligne avant ni après." }),
-  lourd:    Object.freeze({ effort: "high",   totalMs: 180000, prompt: "" })
+  simple:   Object.freeze({ effort: "medium", temperature: 0.6, totalMs: 75000,  prompt: "[RÉPONSE SIMPLE] Lis chaque mot avant de répondre : repère les dates (hier, aujourd'hui, demain), les négations et les pièges. Une action passée ne change pas une quantité donnée au présent. Réponds naturellement et chaleureusement, directement à la question posée, au format demandé. Pas de formules creuses, pas de question de précision inutile : si la demande est claire, réponds." }),
+  standard: Object.freeze({ effort: "medium", temperature: 0.3, totalMs: 120000, prompt: "[RÉPONSE D'EXPERT] Réponds comme un expert qui a lu les sources : précis, concret et complet, sans remplissage. Structure : (1) la réponse directe en tête ; (2) les détails qui servent vraiment — chiffres, dates, noms, prix, étapes, conditions, exceptions — en croisant les sources ; (3) un point d'attention ou une nuance si nécessaire ; (4) une suggestion courte à la fin seulement si elle est utile. Préfère un exemple concret à une généralité. Pas d'excuses ni de « selon mes sources » répété. Appuie-toi sur le dossier de recherche, la mémoire d'Exaucé et les outils AVANT de répondre. Ne devine jamais : si une information n'est pas dans les sources, dis-le. Si plusieurs personnes ou choses portent ce nom, présente les plus probables et demande laquelle. Écris les noms en gras dans la phrase, sans retour à la ligne avant ni après." }),
+  lourd:    Object.freeze({ effort: "high",   temperature: null, totalMs: 180000, prompt: "" })
 });
 
 const STANDARD_INTENTS = new Set(["PERSONNE", "VIDEO", "ACTUALITE", "DOCUMENT", "FINANCE", "SPORT"]);
@@ -30,8 +30,8 @@ function levelFor({ message = "", intent = "", mode = "single", reason = "", has
 
 // reasoning_effort n'est accepté que par les modèles gpt-oss : on ne l'envoie à aucun autre (évite les erreurs 400).
 function applyEffort(chain, level) {
-  const effort = (PROFILES[level] || PROFILES.simple).effort;
-  return chain.map((pc) => (/gpt-oss/i.test(pc.model || "") ? { ...pc, reasoningEffort: effort } : pc));
+  const p = PROFILES[level] || PROFILES.simple;
+  return chain.map((pc) => ({ ...pc, ...(p.temperature != null ? { temperature: p.temperature } : {}), ...(/gpt-oss/i.test(pc.model || "") ? { reasoningEffort: p.effort } : {}) }));   // température basse = réponses factuelles plus fiables
 }
 
 // Salutations, remerciements, petites phrases : réponse immédiate (modèle le plus rapide, effort minimal, relais après 3,5 s sans réponse).
